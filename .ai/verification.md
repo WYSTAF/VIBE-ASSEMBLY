@@ -1,12 +1,53 @@
 # Verification Record & Proven Baselines
 
-**Current feature proven:** v2.6.0 Computer Use Phases 1–2 - pure overlay state,
+**Current feature proven:** v2.7.0 Computer Use Phases 3–4 foundation -
+cross-platform action protocol (`ComputerAction`, `to_physical` fail-closed
+conversion, ReadOnly/Mutating tiering), fail-closed `SafetyPolicy`
+(AskEveryTime default, allowlists, credential/payment takeover, pre-flight,
+budgets, kill-switch), `DryRunDriver`, mandatory post-action screenshot
+verification, and the JSONL audit log. Dry-run only: no OS input injection.
+Live `SendInput`/capture driver and Phase 5 remain pending for v2.8.0.
+
+**Test suites and checks executed (v2.7.0, Linux-local; Windows full-workspace
+gates run in GitHub Actions CI):**
+
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo clippy -p va-core -p va-harness -p va-cli --all-targets -- -D warnings`
+- [x] `cargo test -p va-core -p va-harness -p va-cli` - 275 passed locally;
+      the only failures are the 2 UDP-discovery tests in va-core
+      `local_node_test`, which fail identically on pristine v2.6.0 in this
+      sandbox (UDP loopback unavailable) and pass in CI
+- [x] `cargo build --release -p va-cli` - `vibe-assembly 2.7.0`
+- [x] `git diff --check`
+- [x] Computer Use protocol - uniform/fractional/offset-origin conversion;
+      rejection of out-of-bounds, negative, NaN/infinite, zero/negative
+      scale, and invalid bounds; tier classification for every variant;
+      action JSON round-trip
+- [x] Safety policy - AskEveryTime gates mutating batches (0 executed
+      unapproved, executed when approved), read-only batches auto-run,
+      unknown app denied, disabled mode denied, AutoRun allows, unknown
+      domain denied / allowed domain passes (case-insensitive)
+- [x] Takeover - password/payment flag, `Password` field hint, and `Payment`
+      window title all require takeover; `[Takeover, Screenshot]` captures
+      zero screenshots and audits `screenshot_skipped_takeover`
+- [x] Bounded execution - stop on first driver failure, kill-switch before
+      and mid-batch, step limit as a pre-execution error, cost limit,
+      virtual-Wait duration limit, invalid coordinates rejected before any
+      execution
+- [x] Verification & audit - approved click is verified with differing
+      before/after frame hashes; audit JSONL round-trips and appends
+- [x] CLI/MCP - `computer-use policy --json` strict defaults; dry-run
+      verdicts allowed / needs_approval / takeover_required / denied (bare
+      array denied for the default unknown app, non-zero exit); MCP
+      `vibe_assembly_computer_use_dry_run` verdicts + tools/list entry
+
+**Previous feature proven (v2.6.0):** Computer Use Phases 1–2 - pure overlay state,
 DPI transforms, eased motion, pre-click/click feedback, fading trail,
 premultiplied BGRA rasterizer, native Win32 click-through layered window,
 reduced motion, zero-idle redraws, `Esc` kill-switch, and `--overlay-demo`.
-Visual-only: no OS input injection. Phases 3–5 remain pending.
+Visual-only: no OS input injection.
 
-**Test suites and checks executed:**
+**Test suites and checks executed (v2.6.0):**
 
 - [x] `cargo fmt --all -- --check`
 - [x] `cargo clippy --workspace --all-targets -- -D warnings`

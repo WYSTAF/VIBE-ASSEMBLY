@@ -6,6 +6,8 @@
 //! * `vibe_assembly_judge_diff`: evaluates a unified diff against anti-slop and minimalism rules.
 //! * `vibe_assembly_session_dag`: queries DAG state, forks branches, or triggers rollback.
 //! * `vibe_assembly_auto_combo`: returns optimal 6-role allocations from models or router.
+//! * `vibe_assembly_computer_use_dry_run`: read-only pre-flight + dry-run of a
+//!   Computer Use action batch against the fail-closed safety policy.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -17,6 +19,10 @@ use serde_json::{json, Value};
 use va_core::knowledge::auto_combo;
 use va_core::router_client::fetch_default;
 use va_core::runtime::AtomicStateSync;
+use va_harness::computer_use::{
+    ComputerAction, ComputerUseRunner, DryRunDriver, PolicyDecision, SafetyPolicy, ScreenRect,
+    ScreenshotScale, TargetContext,
+};
 use va_harness::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use va_harness::judge::{Judge, Verdict};
 use va_harness::patcher::{apply_patch, segment_blocks, short_hash, PatchOp};
@@ -274,6 +280,33 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                             "language": { "type": "string" },
                             "domain": { "type": "string" }
                         }
+                    }
+                },
+                {
+                    "name": "vibe_assembly_computer_use_dry_run",
+                    "description": "Read-only: validate a proposed Computer Use action batch against the default fail-closed SafetyPolicy and simulate it with the DryRunDriver (never touches the OS). Returns verdict allowed | needs_approval | takeover_required | denied with reasons.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "actions": {
+                                "type": "array",
+                                "description": "Ordered action batch, e.g. [{\"type\":\"screenshot\"},{\"type\":\"click\",\"button\":\"left\",\"x\":10,\"y\":20}]"
+                            },
+                            "target": {
+                                "type": "object",
+                                "description": "Optional TargetContext {app_name, window_title, domain, field_hint, is_password_or_payment}"
+                            },
+                            "approved": {
+                                "type": "boolean",
+                                "description": "Whether a human approved this mutating batch (default false)"
+                            },
+                            "allowed_apps": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optional app allowlist for this dry-run simulation only"
+                            }
+                        },
+                        "required": ["actions"]
                     }
                 }
             ]
@@ -805,6 +838,80 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 "isError": false
             }))
         }
+        "vibe_assembly_computer_use_dry_run" => {
+            let actions_value = args.get("actions").cloned().ok_or_else(
+                || json!({"code": -32602, "message": "Missing required argument `actions`"}),
+            )?;
+            let actions: Vec<ComputerAction> = serde_json::from_value(actions_value).map_err(
+                |e| json!({"code": -32602, "message": format!("Invalid `actions`: {e}")}),
+            )?;
+            let target: TargetContext = match args.get("target") {
+                Some(t) => serde_json::from_value(t.clone()).map_err(
+                    |e| json!({"code": -32602, "message": format!("Invalid `target`: {e}")}),
+                )?,
+                None => TargetContext::default(),
+            };
+            let approved = args
+                .get("approved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut policy = SafetyPolicy::default();
+            if let Some(apps) = args.get("allowed_apps") {
+                policy.allowed_apps = serde_json::from_value(apps.clone()).map_err(
+                    |e| json!({"code": -32602, "message": format!("Invalid `allowed_apps`: {e}")}),
+                )?;
+            }
+            let preflight = policy.preflight(&actions, &target);
+            let aborted = std::sync::atomic::AtomicBool::new(false);
+            let mut driver = DryRunDriver::new(target.clone());
+            let result = ComputerUseRunner::new().run_batch(
+                &mut driver,
+                &policy,
+                &actions,
+                &target,
+                approved,
+                Some("mcp"),
+                &aborted,
+                &ScreenshotScale::uniform(1.0),
+                &ScreenRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                },
+            );
+            let (verdict, executed, audit_entries, stopped_reason) = match &result {
+                Ok(report) => {
+                    let verdict = match report.stopped_reason.as_deref() {
+                        Some("takeover_required") => PolicyDecision::RequireTakeover.as_str(),
+                        Some("needs_approval") => PolicyDecision::NeedsApproval.as_str(),
+                        _ => PolicyDecision::Allowed.as_str(),
+                    };
+                    (
+                        verdict,
+                        report.executed,
+                        report.audit.len(),
+                        report.stopped_reason.clone(),
+                    )
+                }
+                Err(e) => (PolicyDecision::Denied.as_str(), 0, 0, Some(e.to_string())),
+            };
+            let payload = json!({
+                "verdict": verdict,
+                "reasons": preflight.reasons,
+                "executed": executed,
+                "audit_entries": audit_entries,
+                "stopped_reason": stopped_reason,
+                "dry_run": true
+            });
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                }],
+                "isError": false
+            }))
+        }
         unknown => Err(json!({
             "code": -32601,
             "message": format!("Unknown tool: {unknown}")
@@ -915,6 +1022,74 @@ mod tests {
         assert!(names.contains(&"vibe_assembly_repomap"));
         assert!(names.contains(&"vibe_assembly_diagnose_blocks"));
         assert!(names.contains(&"vibe_assembly_tournament_step"));
+        assert!(names.contains(&"vibe_assembly_computer_use_dry_run"));
+    }
+
+    #[test]
+    fn mcp_computer_use_dry_run_verdicts() {
+        let root = mcp_temp_root("cu");
+        let target = json!({
+            "app_name": "TestApp", "window_title": "Doc",
+            "domain": null, "field_hint": null, "is_password_or_payment": false
+        });
+        let payload = |resp: &Value| -> Value {
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text payload");
+            serde_json::from_str(text).unwrap()
+        };
+        // Read-only batch, allowlisted app: allowed and executed in dry-run.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_computer_use_dry_run",
+            json!({
+                "actions": [{ "type": "screenshot" }, { "type": "wait", "ms": 5 }],
+                "target": target,
+                "allowed_apps": ["TestApp"]
+            }),
+        );
+        let body = payload(&resp);
+        assert_eq!(body["verdict"], "allowed", "resp: {resp}");
+        assert_eq!(body["executed"], 2);
+        // Mutating batch without approval: needs_approval, nothing executed.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_computer_use_dry_run",
+            json!({
+                "actions": [{ "type": "click", "button": "left", "x": 10, "y": 10 }],
+                "target": target,
+                "allowed_apps": ["TestApp"]
+            }),
+        );
+        let body = payload(&resp);
+        assert_eq!(body["verdict"], "needs_approval", "resp: {resp}");
+        assert_eq!(body["executed"], 0);
+        // Sensitive target: takeover_required even for a screenshot.
+        let mut sensitive = target.clone();
+        sensitive["is_password_or_payment"] = json!(true);
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_computer_use_dry_run",
+            json!({
+                "actions": [{ "type": "screenshot" }],
+                "target": sensitive,
+                "allowed_apps": ["TestApp"]
+            }),
+        );
+        let body = payload(&resp);
+        assert_eq!(body["verdict"], "takeover_required", "resp: {resp}");
+        assert_eq!(body["executed"], 0);
+        // Unknown app under the default policy: denied.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_computer_use_dry_run",
+            json!({
+                "actions": [{ "type": "screenshot" }],
+                "target": target
+            }),
+        );
+        let body = payload(&resp);
+        assert_eq!(body["verdict"], "denied", "resp: {resp}");
     }
 
     #[test]

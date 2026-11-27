@@ -23,6 +23,10 @@ use va_core::parser::{parse_active_task, validate_contract, verified_steps};
 use va_core::router::{fetch_live_assignment, parse_env_router_endpoint};
 use va_core::runtime::{detect_system_specs, AtomicStateSync};
 use va_core::state::Workspace;
+use va_harness::computer_use::{
+    AppApprovalMode, ComputerAction, ComputerUseRunner, DryRunDriver, PolicyDecision, SafetyPolicy,
+    ScreenRect, ScreenshotScale, TargetContext, SENSITIVE_MARKERS,
+};
 use va_harness::engine::{Engine, EngineError, StagnationPolicy};
 use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use va_harness::session::{ContextWindowConfig, NodeKind, Session};
@@ -244,6 +248,34 @@ enum Command {
         #[command(subcommand)]
         action: HarnessCommand,
     },
+    /// Computer Use safety policy and dry-run action batches (never touches the OS)
+    ComputerUse {
+        #[command(subcommand)]
+        action: ComputerUseCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ComputerUseCommand {
+    /// Print the default Computer Use safety policy (modes, allowlists, budgets)
+    Policy {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate and simulate a JSON action batch through the safety policy
+    /// and the dry-run driver. Plan format: either a bare array of actions,
+    /// or an object {"target": {...}, "actions": [...], "approved": bool,
+    /// "scale": {"scale_x": 1.0, "scale_y": 1.0}, "bounds": {"x": 0, "y": 0,
+    /// "width": 1920, "height": 1080}, "policy": {"allowed_apps": [...],
+    /// "allowed_domains": [...], "app_modes": {...}}}
+    DryRun {
+        /// Path to the plan JSON file
+        plan: PathBuf,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -395,6 +427,9 @@ fn main() -> ExitCode {
         Some(Command::Harness { action }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
             return run_harness(&root, action);
+        }
+        Some(Command::ComputerUse { action }) => {
+            return run_computer_use(action);
         }
         Some(Command::Blocks { file }) => {
             return run_blocks(file);
@@ -2366,6 +2401,234 @@ fn run_profile(root: &Path, profile: Option<&str>, json: bool) -> ExitCode {
             specs.is_zero_wear_active()
         );
         println!();
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_computer_use(command: &ComputerUseCommand) -> ExitCode {
+    match command {
+        ComputerUseCommand::Policy { json } => {
+            let policy = SafetyPolicy::default();
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "default_mode": policy.default_mode.as_str(),
+                        "app_modes": {},
+                        "allowed_apps": policy.allowed_apps,
+                        "allowed_domains": policy.allowed_domains,
+                        "max_steps": policy.max_steps,
+                        "max_duration_ms": policy.max_duration_ms,
+                        "max_cost_micros": policy.max_cost_micros,
+                        "cost_per_action_micros": policy.cost_per_action_micros,
+                        "tiers": {
+                            "read_only": ["screenshot", "move", "wait"],
+                            "mutating": ["click", "double_click", "drag", "scroll", "keypress", "type", "takeover"]
+                        },
+                        "sensitive_markers": SENSITIVE_MARKERS,
+                        "decisions": ["allowed", "needs_approval", "takeover_required", "denied"],
+                        "note": "Dry-run only: no OS input injection. Unknown apps/domains are denied by default; sensitive targets always require takeover."
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                let p = Palette::detect();
+                println!(
+                    "\n {}🖱️ COMPUTER USE SAFETY POLICY (dry-run only){}",
+                    p.bold, p.reset
+                );
+                println!("  Default per-app mode: {}", policy.default_mode.as_str());
+                println!("  Allowed apps: {:?}", policy.allowed_apps);
+                println!("  Allowed domains: {:?}", policy.allowed_domains);
+                println!(
+                    "  Budgets: max_steps {}, max_duration_ms {}, max_cost_micros {} (cost/action {})",
+                    policy.max_steps,
+                    policy.max_duration_ms,
+                    policy.max_cost_micros,
+                    policy.cost_per_action_micros
+                );
+                println!("  Read-only (auto-run): screenshot, move, wait");
+                println!(
+                    "  Mutating (approval-gated): click, double_click, drag, scroll, keypress, type, takeover"
+                );
+                println!(
+                    "  Sensitive markers (hard takeover): {}",
+                    SENSITIVE_MARKERS.join(", ")
+                );
+                println!("  Unknown apps/domains are denied by default.");
+                println!();
+            }
+            ExitCode::SUCCESS
+        }
+        ComputerUseCommand::DryRun { plan, json } => run_computer_use_dry_run(plan, *json),
+    }
+}
+
+/// Parsed `computer-use dry-run` plan (see the subcommand help for the format).
+struct CuPlan {
+    target: TargetContext,
+    actions: Vec<ComputerAction>,
+    approved: bool,
+    scale: ScreenshotScale,
+    bounds: ScreenRect,
+    policy: SafetyPolicy,
+}
+
+fn parse_cu_plan(text: &str) -> Result<CuPlan, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid plan JSON: {e}"))?;
+    let mut plan = CuPlan {
+        target: TargetContext::default(),
+        actions: Vec::new(),
+        approved: false,
+        scale: ScreenshotScale::uniform(1.0),
+        bounds: ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        },
+        policy: SafetyPolicy::default(),
+    };
+    if value.is_array() {
+        plan.actions =
+            serde_json::from_value(value).map_err(|e| format!("invalid action batch: {e}"))?;
+        return Ok(plan);
+    }
+    let actions = value
+        .get("actions")
+        .cloned()
+        .ok_or_else(|| "plan object requires an `actions` array".to_string())?;
+    plan.actions =
+        serde_json::from_value(actions).map_err(|e| format!("invalid action batch: {e}"))?;
+    if let Some(target) = value.get("target") {
+        plan.target =
+            serde_json::from_value(target.clone()).map_err(|e| format!("invalid target: {e}"))?;
+    }
+    plan.approved = value
+        .get("approved")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if let Some(scale) = value.get("scale") {
+        plan.scale =
+            serde_json::from_value(scale.clone()).map_err(|e| format!("invalid scale: {e}"))?;
+    }
+    if let Some(bounds) = value.get("bounds") {
+        plan.bounds =
+            serde_json::from_value(bounds.clone()).map_err(|e| format!("invalid bounds: {e}"))?;
+    }
+    if let Some(overrides) = value.get("policy") {
+        if let Some(apps) = overrides.get("allowed_apps") {
+            plan.policy.allowed_apps = serde_json::from_value(apps.clone())
+                .map_err(|e| format!("invalid allowed_apps: {e}"))?;
+        }
+        if let Some(domains) = overrides.get("allowed_domains") {
+            plan.policy.allowed_domains = serde_json::from_value(domains.clone())
+                .map_err(|e| format!("invalid allowed_domains: {e}"))?;
+        }
+        if let Some(modes) = overrides.get("app_modes") {
+            let modes: std::collections::BTreeMap<String, AppApprovalMode> =
+                serde_json::from_value(modes.clone())
+                    .map_err(|e| format!("invalid app_modes: {e}"))?;
+            plan.policy.app_modes = modes;
+        }
+    }
+    Ok(plan)
+}
+
+fn run_computer_use_dry_run(plan_path: &Path, json: bool) -> ExitCode {
+    let text = match std::fs::read_to_string(plan_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("❌ Cannot read plan {}: {e}", plan_path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let plan = match parse_cu_plan(&text) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("❌ {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let preflight = plan.policy.preflight(&plan.actions, &plan.target);
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+    let mut driver = DryRunDriver::new(plan.target.clone());
+    let result = ComputerUseRunner::new().run_batch(
+        &mut driver,
+        &plan.policy,
+        &plan.actions,
+        &plan.target,
+        plan.approved,
+        Some("cli"),
+        &aborted,
+        &plan.scale,
+        &plan.bounds,
+    );
+    let (verdict, executed, verified, audit_entries, stopped_reason, in_takeover, error) =
+        match &result {
+            Ok(report) => {
+                let verdict = match report.stopped_reason.as_deref() {
+                    Some("takeover_required") => PolicyDecision::RequireTakeover.as_str(),
+                    Some("needs_approval") => PolicyDecision::NeedsApproval.as_str(),
+                    _ => PolicyDecision::Allowed.as_str(),
+                };
+                (
+                    verdict,
+                    report.executed,
+                    report.verified_count,
+                    report.audit.len(),
+                    report.stopped_reason.clone(),
+                    report.in_takeover,
+                    None,
+                )
+            }
+            Err(e) => (
+                PolicyDecision::Denied.as_str(),
+                0,
+                0,
+                0,
+                None,
+                false,
+                Some(e.to_string()),
+            ),
+        };
+    let mut reasons = preflight.reasons.clone();
+    if let Some(e) = &error {
+        reasons.push(e.clone());
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "verdict": verdict,
+                "reasons": reasons,
+                "executed": executed,
+                "verified": verified,
+                "audit_entries": audit_entries,
+                "stopped_reason": stopped_reason,
+                "in_takeover": in_takeover,
+                "mutating_count": preflight.mutating_count,
+                "readonly_count": preflight.readonly_count,
+                "dry_run": true
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        println!("Computer Use dry-run (no OS actions taken)");
+        println!("  Verdict: {verdict}");
+        for reason in &reasons {
+            println!("  Reason: {reason}");
+        }
+        println!("  Executed: {executed} (verified: {verified})");
+        println!("  Audit entries: {audit_entries}");
+        if let Some(reason) = &stopped_reason {
+            println!("  Stopped: {reason}");
+        }
+    }
+    if verdict == PolicyDecision::Denied.as_str() {
+        ExitCode::from(1)
+    } else {
         ExitCode::SUCCESS
     }
 }

@@ -1,8 +1,8 @@
 # Current Operational State
 
-- **Active Milestone:** v2.6.0 Computer Use Phases 1–2 visual overlay
-- **Release:** v2.6.0 - pure Rust overlay state/DPI/motion engine, premultiplied BGRA rasterizer, native Win32 click-through topmost layered window, brand-yellow cursor/trail/ring/squash, reduced-motion support, zero-idle redraws, shared `Esc` kill-switch, and non-mutating `--overlay-demo`. No OS input injection, no new dependencies; Phases 3–5 action protocol, approvals/takeover, and screenshot transcript stream remain pending.
-- **Current Assignment:** Complete - v2.6.0 Phases 1–2 finalized for release.
+- **Active Milestone:** v2.7.0 Computer Use Phases 3–4 foundation: action protocol & safety policy core (dry-run only)
+- **Release:** v2.7.0 - cross-platform `va-harness::computer_use`: ordered action protocol with fail-closed screenshot-to-physical coordinate conversion, deterministic ReadOnly/Mutating tiering, fail-closed `SafetyPolicy` (per-app AskEveryTime default, app/domain allowlists denying unknowns, credential/payment hard takeover with zero screenshots during takeover, batch pre-flight, step/duration/cost budgets, shared kill-switch, `&SafetyPolicy` prompt-injection boundary), `DesktopDriver` + deterministic `DryRunDriver`, mandatory post-action screenshot verification, and append-only JSONL audit log. CLI `computer-use policy|dry-run` and MCP `vibe_assembly_computer_use_dry_run` surfaces added. Duplicate `Cursor/*(1).svg` files removed. No OS input injection, no new dependencies; live Win32 `SendInput`/capture driver and the Phase 5 screenshot transcript stream remain pending for v2.8.0.
+- **Current Assignment:** Complete - v2.7.0 Phases 3–4 foundation finalized for release.
 - **Planning Status:** Complete.
 - **Implementation Status:**
   - `va-core`: parser, single-writer task lock, allocator, model knowledge,
@@ -19,8 +19,10 @@
     repeated-anchor rejection, RepoMap, diagnostic pinpointer, review, judge
     with language/mode guardrails, sandbox, tournament, Harness^2 surfaces,
     contrastive recovery, `.ai/EXPERIENCE.md`, the execution engine with
-    read-only/stagnation enforcement, and the production live planner
-    (Boss -> Code -> Verify -> Debug -> Judge).
+    read-only/stagnation enforcement, the production live planner
+    (Boss -> Code -> Verify -> Debug -> Judge), and `computer_use` (Computer
+    Use action protocol, fail-closed safety policy, dry-run driver,
+    post-action screenshot verification, JSONL audit log).
   - `va-cli`: `vibe-assembly` with `status`, `models`, `doctor`, `init`,
     `reset`, `up`, `repomap`, `diagnose`, `run`, `prompt`, `chat`, `tui`/`top`,
     `profile`, `session`, `mcp`, `patch`, `blocks`, `fork`, `rollback`, and
@@ -30,6 +32,11 @@
     spawns Vibe Router and Vibe Local and reports LAN Pocket Workers (human
     and `--json`); `doctor` checks the local inference node; `models` and
     auto-combo merge zero-cost local models when the router is offline.
+    `computer-use policy [--json]` prints the default Computer Use safety
+    policy and `computer-use dry-run <plan.json> [--json]` validates and
+    simulates an action batch via `DryRunDriver` (never touches the OS);
+    the MCP server adds the read-only `vibe_assembly_computer_use_dry_run`
+    tool.
   - `va-desktop`: native GPUI 0.2.2 Liquid Glass default surface (persisted
     night/day palettes, hover nav with pinned Session/Changes/Editor/History
     drawer, fit-to-height sections, nav-clear card text, real command search,
@@ -47,8 +54,13 @@
     `win32.rs`) with `--overlay-demo`, DPI mapping, eased yellow cursor/trail,
     supplied rounded cursor assets, cursor halo/click rays, screen-edge glow,
     reduced motion, zero-idle frames, and `Esc` abort.
-- **Verification Status:** 323 tests passing, 0 failed; clippy clean with
-  `-D warnings`; formatting clean; release build produced both binaries; native
-  `--overlay-demo` exited cleanly.
+- **Verification Status:** 354 tests in the workspace (323 at v2.6.0 + 31 new
+  Computer Use tests). Verified locally on Linux: formatting clean; clippy
+  clean with `-D warnings` for va-core/va-harness/va-cli; 275 headless tests
+  passing (va-core 88, va-harness 172, va-cli 15) with only the 2 pre-existing
+  sandbox UDP-discovery failures in va-core `local_node_test` (identical on
+  pristine v2.6.0 - UDP loopback is unavailable in the sandbox); release CLI
+  builds and reports `vibe-assembly 2.7.0`. Full-workspace Windows gates run
+  in GitHub Actions CI.
 - **Resume Anchor:** n/a - wave verified and complete.
 - **Blockers:** None.

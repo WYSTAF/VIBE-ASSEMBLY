@@ -9,14 +9,14 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](LICENSE)
 
 
-**v2.6.0 - a production-hardened, pure-Rust multi-agent coding workspace closing the ChukarAI ecosystem triangle: Vibe Local zero-cost inference (127.0.0.1:20129) and LAN Pocket Workers (UDP :20131) are discovered, merged into the Liquid Glass model menu, and driven directly when the router is offline, with live tok/s and backend telemetry. Computer Use Phases 1–2 add a native Win32 click-through yellow cursor overlay with Per-Monitor v2 DPI mapping, eased motion, pre-click ring, click squash, fading ribbon trail, reduced-motion support, zero-idle redraws, and an `Esc` kill-switch. The overlay is visual-only: it performs no mouse or keyboard input injection.**
+**v2.7.0 - a production-hardened, pure-Rust multi-agent coding workspace closing the ChukarAI ecosystem triangle: Vibe Local zero-cost inference (127.0.0.1:20129) and LAN Pocket Workers (UDP :20131) are discovered, merged into the Liquid Glass model menu, and driven directly when the router is offline, with live tok/s and backend telemetry. Computer Use Phases 1–2 add a native Win32 click-through yellow cursor overlay with Per-Monitor v2 DPI mapping, eased motion, pre-click ring, click squash, fading ribbon trail, reduced-motion support, zero-idle redraws, and an `Esc` kill-switch. Phases 3–4 (v2.7.0) add the cross-platform action protocol and fail-closed safety policy core in `va-harness` — dry-run only: no mouse or keyboard input injection exists yet (live `SendInput` is planned for v2.8.0).**
 
 Vibe Assembly lets small, focused agents build and maintain large software
 projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 323 tests passing, clippy clean with `-D warnings`, both
+**Current status:** 354 tests passing, clippy clean with `-D warnings`, both
 release binaries build. GitHub Actions runs the full workspace on Windows and
 the core/harness/CLI crates on headless Linux. There is no browser runtime,
 webview, or Node/npm toolchain.
@@ -193,9 +193,61 @@ are capped at 60 fps and idle state burns zero frames. Windows reduced-motion pr
 `Esc` or the shared atomic kill-switch aborts immediately.
 
 This phase is **visual-only**. It contains no `SendInput`, mouse synthesis, or
-keyboard synthesis. Phases 3–5 (action protocol/input injection, per-app
-approval and takeover gates, and screenshot transcript stream) are not
-implemented.
+keyboard synthesis. The Phase 3–4 protocol and safety foundation ships in
+v2.7.0 (next section, dry-run only); live input injection and the Phase 5
+screenshot transcript stream are not implemented yet.
+
+### Computer Use action protocol & safety core (Phases 3–4, dry-run only)
+
+`va-harness::computer_use` implements the Computer Use action protocol and
+fail-closed safety policy from `DEEP_RESEARCH_COMPUTER_USE.md` as pure,
+cross-platform Rust — no OS calls, no new dependencies:
+
+- **Protocol:** an ordered `ComputerAction` batch (`screenshot`, `move`,
+  `click`, `double_click`, `drag`, `scroll`, `keypress`, `type`, `wait`,
+  `takeover`) with screenshot-space coordinates treated as untrusted and
+  converted by `to_physical` (`round((point - origin) * scale)`, fail-closed
+  on non-finite, negative, or out-of-bounds values). Read-only actions
+  (`screenshot`/`move`/`wait`) are tiered separately from mutating ones.
+- **Safety policy:** per-app approval modes (`ask_every_time` default,
+  `auto_run`, `disabled`), app/domain allowlists that deny unknown targets,
+  a hard takeover block for credential/payment fields (never auto-run, never
+  screenshotted during takeover), whole-batch pre-flight gating, step /
+  duration / cost budgets, and a shared kill-switch checked before every
+  action. Screen content can never widen the policy: runners take
+  `&SafetyPolicy`, never `&mut`.
+- **Verification & audit:** mutating actions are bracketed by screenshots and
+  only count as verified when the after-capture succeeds; every attempt is
+  recorded as a structured `AuditEntry` (JSONL, `.ai/computer_use_audit.jsonl`).
+
+Try it without touching the OS:
+
+```bash
+# Print the default safety policy
+vibe-assembly computer-use policy --json
+
+# Validate + simulate a plan through the policy and the DryRunDriver
+vibe-assembly computer-use dry-run plan.json --json
+```
+
+A plan is either a bare array of actions, or an object with `target`,
+`actions`, `approved`, `scale`, `bounds`, and optional `policy` overrides
+(`allowed_apps`, `allowed_domains`, `app_modes`):
+
+```json
+{
+  "target": { "app_name": "TestApp", "window_title": "Doc", "domain": null,
+              "field_hint": null, "is_password_or_payment": false },
+  "policy": { "allowed_apps": ["TestApp"] },
+  "approved": false,
+  "actions": [{ "type": "screenshot" }, { "type": "wait", "ms": 250 }]
+}
+```
+
+Verdicts are `allowed`, `needs_approval`, `takeover_required`, or `denied`.
+The same dry-run is exposed to other agents as the read-only MCP tool
+`vibe_assembly_computer_use_dry_run`. Live OS input injection (`SendInput`)
+and a Win32 capture driver remain planned for v2.8.0.
 
 ### Paper & Ink editor workbench
 
@@ -256,6 +308,8 @@ Chat / Architect remains a hard read-only boundary.
 | `patch` | Apply a hash-anchored patch by block hash |
 | `blocks` | List block hashes in a file |
 | `harness inspect` | Show the c1..c8 surfaces, per-task overlays, and EXPERIENCE.md lessons |
+| `computer-use policy` | Print the default Computer Use safety policy (dry-run core) |
+| `computer-use dry-run <plan.json>` | Validate and simulate a Computer Use action batch against the safety policy without touching the OS |
 
 `--root <path>` is a global option. Commands that support machine-readable
 output list `--json` in their `--help` (for example `up`, `repomap`, `diagnose`,
@@ -315,6 +369,7 @@ live in `.ai/EXPERIENCE.md`; the trajectory DAG lives in `.ai/session.jsonl`.
 | `components` | The eight modular harness surfaces (`c1..c8`) loaded from `va-core::prompts`, with per-task overlays in `.ai/harness_overlays/<task_id>/` and strict reset-to-base isolation |
 | `recursive` | `Propose -> Probe -> Compose` contrastive loop: zero-overhead fast path, failure/opt-in probing, two-branch DAG fork, and evidence-scored merge |
 | `live_planner` | Real `POST /v1/chat/completions` Boss -> Code -> Verify -> Debug -> Judge loop with Vibe-Link headers and telemetry |
+| `computer_use` | Computer Use action protocol + fail-closed safety policy core: coordinate validation, per-app approval, allowlists, credential/payment takeover, budgets + kill-switch, `DesktopDriver`/`DryRunDriver`, post-action screenshot verification, JSONL audit log (dry-run only, no OS input injection) |
 | `engine` | Orchestration with auto-compaction, read-only enforcement, stagnation detection, and judge-verified hashes |
 
 Useful harness commands:
@@ -461,7 +516,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`, and
 `va-cli` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **323 tests passing**, clippy clean, both release binaries
+Current workspace: **354 tests passing**, clippy clean, both release binaries
 built. GitHub Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI crates. The live HTTP planner is tested against a local mock
 OpenAI-compatible TCP server; unit tests cover compaction, think-trace eviction,

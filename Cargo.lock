@@ -5099,7 +5099,7 @@ dependencies = [
 
 [[package]]
 name = "va-cli"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "clap",
  "serde",
@@ -5110,7 +5110,7 @@ dependencies = [
 
 [[package]]
 name = "va-core"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "regex",
  "serde",
@@ -5119,7 +5119,7 @@ dependencies = [
 
 [[package]]
 name = "va-desktop"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "gpui",
  "va-core",
@@ -5128,7 +5128,7 @@ dependencies = [
 
 [[package]]
 name = "va-harness"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "regex",
  "serde",

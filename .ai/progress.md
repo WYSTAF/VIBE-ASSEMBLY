@@ -4,6 +4,15 @@
 
 - **v2.0.0 Production Hardening and Feature Completion (ADR-018)**
 - Status: implementation complete; final verification gates green.
+- **v2.7.0 (2026-11-27):** Computer Use Phases 3-4 foundation - cross-platform
+  action protocol + fail-closed safety policy core in `va-harness`
+  (`computer_use`), dry-run only: coordinate validation, per-app approval,
+  allowlists, credential/payment takeover, budgets + kill-switch,
+  `DryRunDriver`, post-action screenshot verification, JSONL audit; CLI
+  `computer-use policy|dry-run` and MCP `vibe_assembly_computer_use_dry_run`.
+  Duplicate `Cursor/*(1).svg` files removed. Live OS input injection and the
+  Phase 5 transcript stream remain pending for v2.8.0. 354 tests in the
+  workspace (31 new); no dependencies added.
 - **v2.6.0 (2026-11-25):** Computer Use Phases 1–2 - pure overlay state, DPI
   transforms, eased motion, pre-click/click feedback, 16-point fading trail,
   premultiplied BGRA rasterizer, native Win32 click-through layered window,

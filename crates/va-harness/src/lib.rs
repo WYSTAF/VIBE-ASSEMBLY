@@ -10,8 +10,11 @@
 //! * [`review`] - git checkpointing and per-step delta isolation.
 //! * [`judge`] - deterministic anti-slop and minimalism gatekeeper.
 //! * [`engine`] - the Observe → Think → Patch → Verify → Judge loop.
+//! * [`computer_use`] - cross-platform Computer Use action protocol and
+//!   fail-closed safety policy core (dry-run only, no OS input injection).
 
 pub mod components;
+pub mod computer_use;
 pub mod diagnostics;
 pub mod engine;
 pub mod experience;
