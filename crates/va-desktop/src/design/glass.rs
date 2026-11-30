@@ -424,6 +424,10 @@ const NAV_W: f32 = 56.0;
 // sparkles, chevron, gaps and padding; anything longer truncates inside.
 const MODEL_PILL_W: f32 = 248.0;
 const MODEL_PILL_W_COMPACT: f32 = 168.0;
+/// The compact pill must stay narrower than the full one — the header
+/// centres on whichever width the layout mode picks, so the ordering is
+/// load-bearing. Checked at compile time, not in a test.
+const _: () = assert!(MODEL_PILL_W_COMPACT < MODEL_PILL_W);
 // The edge nav is drawn as a blade: a straight left edge, a top scooped away
 // by a wide S-curve, a rounded bottom-left corner and a taper that ends in a
 // point at the lower right. The context arc curls off beside that point.
@@ -1737,8 +1741,6 @@ struct ModelChoice {
     /// `ladder_for_choice`; `Some` with no entries means the Router states
     /// the model takes no explicit effort.
     router_levels: Option<Vec<ThinkingLevel>>,
-    /// A combo's member model ids, when the Router listed them.
-    members: Option<Vec<String>>,
     /// For a combo with known members: the intersection of the members'
     /// ladders, resolved when the catalogue was built (a member need not be
     /// a catalogue row itself, so this cannot be recomputed at render).
@@ -1916,7 +1918,11 @@ fn slider_index(ladder: &[ThinkingLevel], level: ThinkingLevel) -> Option<usize>
     ladder.iter().position(|&step| step == level)
 }
 
-/// Level at a slider index, clamped into the ladder's range.
+/// Level at a slider index, clamped into the ladder's range. The track's
+/// click zones each carry their step's level, so production never converts
+/// an index back — this clamped mapping is the specification the slider
+/// tests pin, and is compiled for them only.
+#[cfg(test)]
 fn level_for_index(ladder: &[ThinkingLevel], index: usize) -> Option<ThinkingLevel> {
     if ladder.is_empty() {
         return None;
@@ -1928,6 +1934,10 @@ fn level_for_index(ladder: &[ThinkingLevel], index: usize) -> Option<ThinkingLev
 /// evenly spaced, so the fraction scales onto the step range and rounds.
 /// The track's invisible click zones are laid out on the same boundaries
 /// (midpoints between step centres), so zone clicks and this helper agree.
+/// The zones carry their level directly, so nothing in production calls
+/// this; it is the executable specification the tests pin, compiled for
+/// them only.
+#[cfg(test)]
 fn snap_step(fraction: f32, steps: usize) -> usize {
     if steps <= 1 {
         return 0;
@@ -2001,7 +2011,6 @@ fn fallback_models() -> Vec<ModelChoice> {
         declared_levels: None,
         preset: None,
         router_levels: None,
-        members: None,
         combo_ladder: None,
     })
     .collect()
@@ -2098,7 +2107,6 @@ fn gateway_combo(
             .effort_levels
             .as_ref()
             .map(|levels| parse_router_levels(levels)),
-        members: model.members,
         combo_ladder,
     }
 }
@@ -2171,7 +2179,6 @@ fn catalog_from_gateway(models: Vec<GatewayModel>) -> Vec<ModelChoice> {
                 custom: false,
                 declared_levels: None,
                 preset: None,
-                members: None,
                 combo_ladder: None,
             }),
         }
@@ -2182,8 +2189,11 @@ fn catalog_from_gateway(models: Vec<GatewayModel>) -> Vec<ModelChoice> {
     combos
 }
 
-/// The catalogue for callers that only have bare model ids (no Router
-/// capability data): every entry is capability-unknown.
+/// Test-fixture shortcut: the catalogue for bare model ids (no Router
+/// capability data), every entry capability-unknown. Production builds
+/// its catalogue from the detailed gateway fetch instead, so this is
+/// compiled for the tests only.
+#[cfg(test)]
 fn catalog_from_ids(ids: Vec<String>) -> Vec<ModelChoice> {
     catalog_from_gateway(
         ids.into_iter()
@@ -2244,7 +2254,6 @@ fn merge_model_catalog(
                 declared_levels: None,
                 preset: None,
                 router_levels: None,
-                members: None,
                 combo_ladder: None,
             });
         }
@@ -2308,7 +2317,6 @@ fn custom_choice(provider: &CustomProvider) -> ModelChoice {
         declared_levels: Some(provider.levels.clone()),
         preset: provider.preset.clone(),
         router_levels: None,
-        members: None,
         combo_ladder: None,
     }
 }
@@ -2984,8 +2992,11 @@ const WORKSPACE_COLORS: [u32; 8] = [
     0xFDCC02, 0x4ADE80, 0x60A5FA, 0xFB923C, 0xF472B6, 0xA78BFA, 0x2DD4BF, 0xFB7185,
 ];
 
-fn workspace_color(index: usize) -> Rgba {
-    rgb(WORKSPACE_COLORS[index % WORKSPACE_COLORS.len()])
+/// The palette entry for a stored colour index, resolved the same way on
+/// every surface; the modulo is what makes a hand-edited index clamp
+/// instead of breaking rendering.
+fn workspace_hex(index: usize) -> u32 {
+    WORKSPACE_COLORS[index % WORKSPACE_COLORS.len()]
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4540,7 +4551,7 @@ impl GlassPreview {
             .workspaces
             .iter()
             .find(|workspace| workspace.id == id)
-            .map(|workspace| WORKSPACE_COLORS[workspace.color % WORKSPACE_COLORS.len()])
+            .map(|workspace| workspace_hex(workspace.color))
             .unwrap_or(0xFDCC02);
         self.begin_switch(PendingSwitch::Activate(id.to_string()), tint, cx);
     }
@@ -6006,7 +6017,7 @@ fn workspace_row(
 ) -> Stateful<Div> {
     let id = workspace.id.clone();
     let remove_id = workspace.id.clone();
-    let hex = WORKSPACE_COLORS[workspace.color % WORKSPACE_COLORS.len()];
+    let hex = workspace_hex(workspace.color);
     let meta = match workspace.folders.len() {
         0 => "No folders".to_string(),
         1 => workspace
@@ -6265,7 +6276,7 @@ fn chat_row(chat: &ChatThread, active: bool, cx: &mut Context<GlassPreview>) -> 
 fn project_chip(workspace: Option<&Workspace>, indexed_files: usize) -> Stateful<Div> {
     let (title, meta, tile_bg, tile_color) = match workspace {
         Some(workspace) => {
-            let hex = WORKSPACE_COLORS[workspace.color % WORKSPACE_COLORS.len()];
+            let hex = workspace_hex(workspace.color);
             let folder = workspace
                 .folders
                 .first()
@@ -6964,6 +6975,17 @@ fn preset_group(
         )
 }
 
+/// Everything `provider_field` needs that is the same for all four fields
+/// of the Add Provider form, bundled so each per-field call only names the
+/// field itself.
+struct ProviderFieldCx<'a> {
+    form: &'a ProviderForm,
+    editing: bool,
+    active: usize,
+    focus: &'a [FocusHandle; PROVIDER_FIELDS],
+    entity: Entity<GlassPreview>,
+}
+
 /// One labelled single-line field of the Add Provider form, wired into the
 /// shared platform-input machinery exactly like the composer and search
 /// inputs. The API key field renders through `masked_field`, so the real
@@ -6971,14 +6993,13 @@ fn preset_group(
 fn provider_field(
     index: usize,
     label: &'static str,
-    form: &ProviderForm,
-    editing: bool,
-    active: usize,
-    focus: FocusHandle,
-    entity: Entity<GlassPreview>,
+    field_cx: &ProviderFieldCx<'_>,
     cx: &mut Context<GlassPreview>,
 ) -> Div {
-    let focused = editing && active == index;
+    let form = field_cx.form;
+    let focus = field_cx.focus[index].clone();
+    let entity = field_cx.entity.clone();
+    let focused = field_cx.editing && field_cx.active == index;
     let (value, selection) = if index == PROVIDER_FIELD_KEY {
         masked_field(&form.key, &form.selections[index])
     } else {
@@ -7181,6 +7202,13 @@ fn provider_form_view(
 ) -> Stateful<Div> {
     let effective = form.effective_preset();
     let valid = provider_form_valid(form);
+    let field_cx = ProviderFieldCx {
+        form,
+        editing,
+        active,
+        focus,
+        entity,
+    };
     div()
         .id("glass-provider-form")
         .max_h(px(340.0))
@@ -7241,41 +7269,20 @@ fn provider_form_view(
         .child(provider_field(
             PROVIDER_FIELD_NAME,
             "PROVIDER NAME",
-            form,
-            editing,
-            active,
-            focus[PROVIDER_FIELD_NAME].clone(),
-            entity.clone(),
+            &field_cx,
             cx,
         ))
         .child(provider_field(
             PROVIDER_FIELD_URL,
             "BASE URL",
-            form,
-            editing,
-            active,
-            focus[PROVIDER_FIELD_URL].clone(),
-            entity.clone(),
+            &field_cx,
             cx,
         ))
-        .child(provider_field(
-            PROVIDER_FIELD_KEY,
-            "API KEY",
-            form,
-            editing,
-            active,
-            focus[PROVIDER_FIELD_KEY].clone(),
-            entity.clone(),
-            cx,
-        ))
+        .child(provider_field(PROVIDER_FIELD_KEY, "API KEY", &field_cx, cx))
         .child(provider_field(
             PROVIDER_FIELD_MODEL,
             "MODEL ID",
-            form,
-            editing,
-            active,
-            focus[PROVIDER_FIELD_MODEL].clone(),
-            entity,
+            &field_cx,
             cx,
         ))
         .child(provider_kind_toggle(form, cx))
@@ -13085,7 +13092,6 @@ mod tests {
             declared_levels: None,
             preset: None,
             router_levels: None,
-            members: None,
             combo_ladder: None,
         }
     }
@@ -13380,8 +13386,8 @@ mod tests {
         assert_eq!(workspace.name, "Named");
         assert_eq!(workspace.color, WORKSPACE_COLORS.len() - 1);
         assert_eq!(
-            workspace_color(workspace.color),
-            rgb(WORKSPACE_COLORS[WORKSPACE_COLORS.len() - 1])
+            workspace_hex(workspace.color),
+            WORKSPACE_COLORS[WORKSPACE_COLORS.len() - 1]
         );
         // A stored entry that fails validation drops the whole blob.
         let blob = "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"\",\"folders\":[\"/x\"],\"color\":0,\"index\":false}]}";
@@ -13451,7 +13457,7 @@ mod tests {
         ] {
             std::fs::write(root.join(file), b"x").expect("write");
         }
-        let files = scan_workspace_files(&[root.clone()]);
+        let files = scan_workspace_files(std::slice::from_ref(&root));
         let names: Vec<String> = files
             .iter()
             .map(|path| {
@@ -13738,7 +13744,6 @@ mod tests {
             },
         ]);
         let combo = catalog.iter().find(|c| c.id == "va_mix").unwrap();
-        assert_eq!(combo.members.as_ref().unwrap().len(), 2);
         // Only the rungs both members honour survive.
         assert_eq!(ladder_for_choice(combo), vec![Fast, Deep]);
 
@@ -13899,7 +13904,8 @@ mod tests {
         assert_eq!(pill_w(true), MODEL_PILL_W_COMPACT);
         assert_eq!(MODEL_PILL_W, 248.0);
         assert_eq!(MODEL_PILL_W_COMPACT, 168.0);
-        assert!(MODEL_PILL_W_COMPACT < MODEL_PILL_W);
+        // The compact < full ordering is a compile-time assertion beside
+        // the constants, so it is not repeated here.
     }
 
     #[test]
