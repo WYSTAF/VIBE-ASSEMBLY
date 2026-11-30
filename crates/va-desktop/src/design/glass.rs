@@ -15,10 +15,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, deferred, div, ease_out_quint, linear_color_stop, linear_gradient, point,
+    canvas, deferred, div, ease_out_quint, fill, linear_color_stop, linear_gradient, point,
     pulsating_between, px, rgb, rgba, Animation, AnimationExt, AnyElement, AnyView, App,
-    Background, BoxShadow, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, FontWeight, HighlightStyle, IntoElement, KeyDownEvent,
+    Background, Bounds, BoxShadow, ClipboardItem, Context, Div, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, FontWeight, HighlightStyle, IntoElement, KeyDownEvent,
     Keystroke, MouseMoveEvent, PathBuilder, PathPromptOptions, Pixels, Point, Rgba, ScrollHandle,
     SharedString, Stateful, StyleRefinement, StyledText, UTF16Selection, UnderlineStyle, Window,
     WindowControlArea,
@@ -568,6 +568,116 @@ fn calm() -> bool {
 
 fn motion(ms: u64) -> Duration {
     Duration::from_millis(if calm() { 1 } else { ms })
+}
+
+// ------------------------------------------------------- pixel dissolve
+
+/// Workspace switches cross through a dot-matrix dissolve (the owner's
+/// "pixel waves"): a wavefront of square cells sweeps the thread region
+/// in the destination's colour, the context swaps at peak coverage, and
+/// the wave recedes. The whole effect is one canvas painting quads,
+/// stepped by a background timer at ~30 steps a second — never a
+/// `.repeat()` animation, which would redraw the window at full refresh
+/// for as long as it lived. Between steps nothing redraws, and when the
+/// transition ends the timer is gone: zero idle cost.
+const DISSOLVE_TOTAL: Duration = Duration::from_millis(700);
+const DISSOLVE_COVER: Duration = Duration::from_millis(300);
+const DISSOLVE_STEP: Duration = Duration::from_millis(33);
+/// The cover's share of the timeline; the swap lands exactly here.
+const DISSOLVE_COVER_FRAC: f32 = 300.0 / 700.0;
+/// Soft edge of the wavefront, in sweep-coordinate units.
+const DISSOLVE_FEATHER: f32 = 0.16;
+/// Per-cell scatter of the wavefront, in sweep-coordinate units.
+const DISSOLVE_JITTER: f32 = 0.05;
+/// Cells are ~12px on a side; the pitch grows on huge panels so the
+/// grid never exceeds this count by construction.
+const DISSOLVE_MIN_PITCH: f32 = 12.0;
+const DISSOLVE_MAX_CELLS: usize = 4096;
+/// Painted alpha snaps to this many discrete steps — stepped levels
+/// are both cheaper and truer to the dot-matrix look.
+const DISSOLVE_LEVELS: f32 = 5.0;
+
+/// A context switch waiting for its dissolve's coverage peak.
+#[derive(Clone, PartialEq)]
+enum PendingSwitch {
+    Activate(String),
+    QuickTasks,
+}
+
+/// A running workspace-switch dissolve. `pending` is applied by the
+/// timer at the coverage peak, never at click time, so the rail and
+/// the thread flip together under full cover.
+struct Dissolve {
+    started: Instant,
+    /// Destination tint, 0xRRGGBB: the workspace's palette colour, or
+    /// brand yellow for quick tasks.
+    tint: u32,
+    pending: PendingSwitch,
+    swapped: bool,
+}
+
+/// Grid geometry for a region of `width`×`height` px: (columns, rows,
+/// pitch). The pitch starts at the 12px minimum and grows until the
+/// cell count fits the cap, so any panel size stays in budget.
+fn dissolve_grid(width: f32, height: f32) -> (usize, usize, f32) {
+    if width <= 0.0 || height <= 0.0 {
+        return (0, 0, DISSOLVE_MIN_PITCH);
+    }
+    let mut pitch = DISSOLVE_MIN_PITCH.max((width * height / DISSOLVE_MAX_CELLS as f32).sqrt());
+    loop {
+        let cols = (width / pitch).ceil() as usize;
+        let rows = (height / pitch).ceil() as usize;
+        if cols * rows <= DISSOLVE_MAX_CELLS {
+            return (cols, rows, pitch);
+        }
+        pitch *= 1.05;
+    }
+}
+
+/// A cell's sweep coordinate: 0 at the leading (top-left) edge, 1 at
+/// the trailing edge, with a diagonal tilt so the wave travels
+/// down-right rather than in a straight vertical line.
+fn dissolve_coord(nx: f32, ny: f32) -> f32 {
+    (nx + 0.35 * ny) / 1.35
+}
+
+/// Where the wavefront sits at local time `t` (0..=1) of either leg.
+/// It travels from just before the leading edge to just past the
+/// trailing one, far enough that even the most-scattered cell at each
+/// extreme fully flips.
+fn dissolve_front(t: f32) -> f32 {
+    let margin = DISSOLVE_FEATHER + DISSOLVE_JITTER;
+    -margin + t.clamp(0.0, 1.0) * (1.0 + 2.0 * margin)
+}
+
+/// Deterministic per-cell scatter of the wavefront within
+/// ±DISSOLVE_JITTER, so the front reads as scattered dots rather than
+/// a ruler-straight line. A pure hash of the cell address: the same
+/// cell jitters the same way on every frame.
+fn dissolve_jitter(col: usize, row: usize) -> f32 {
+    let mut hash = (col as u32).wrapping_mul(0x9E37_79B1) ^ (row as u32).wrapping_mul(0x85EB_CA6B);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0xC2B2_AE35);
+    hash ^= hash >> 16;
+    ((hash % 1000) as f32 / 999.0 * 2.0 - 1.0) * DISSOLVE_JITTER
+}
+
+/// Alpha (0..=1, unquantized) of a cell at sweep coordinate `d` at
+/// `phase` (elapsed / total, 0..=1), computed from wall-clock phase,
+/// never frame counts. Zero before the front arrives, one while
+/// covered, zero again once the receding front has passed.
+fn dissolve_cell_alpha(d: f32, phase: f32) -> f32 {
+    let cover_t = (phase / DISSOLVE_COVER_FRAC).min(1.0);
+    let cover = ((dissolve_front(cover_t) - d) / DISSOLVE_FEATHER).clamp(0.0, 1.0);
+    let reveal_t = ((phase - DISSOLVE_COVER_FRAC) / (1.0 - DISSOLVE_COVER_FRAC)).clamp(0.0, 1.0);
+    let reveal = ((d - dissolve_front(reveal_t)) / DISSOLVE_FEATHER).clamp(0.0, 1.0);
+    cover.min(reveal)
+}
+
+/// The painted alpha for a cell: the raw alpha snapped to
+/// DISSOLVE_LEVELS discrete steps. Zero means "do not paint".
+fn dissolve_level(alpha: f32) -> f32 {
+    (alpha * DISSOLVE_LEVELS).round() / DISSOLVE_LEVELS
 }
 
 // Toggle chips already use brand as their "on" colour; focus stays neutral so
@@ -3146,6 +3256,13 @@ pub struct GlassPreview {
     session_map: bool,
     workspaces: Vec<Workspace>,
     active_workspace: Option<String>,
+    /// The running workspace-switch dissolve, if any. While it lives,
+    /// the pending switch is unapplied: the visible context is still
+    /// the one the wave is covering.
+    dissolve: Option<Dissolve>,
+    /// Bumped per dissolve so a superseded timer loop stops instead of
+    /// stepping its successor.
+    dissolve_gen: usize,
     /// The active workspace's first folder: where the repo snapshot
     /// points while a workspace is active. `None` restores the launch
     /// checkout — the pre-workspace behaviour.
@@ -3279,6 +3396,8 @@ impl GlassPreview {
             session_map: false,
             workspaces,
             active_workspace,
+            dissolve: None,
+            dissolve_gen: 0,
             repo_start,
             workspace_files: Vec::new(),
             repo: RepoSnapshot::default(),
@@ -4329,13 +4448,14 @@ impl GlassPreview {
         {
             return;
         }
-        self.active_workspace = Some(id.to_string());
-        self.persist_workspaces();
-        self.retarget_repo(cx);
-        self.refresh_workspace_index(cx);
-        self.settle_context_chat();
         window.focus(&self.composer_focus);
-        cx.notify();
+        let tint = self
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == id)
+            .map(|workspace| WORKSPACE_COLORS[workspace.color % WORKSPACE_COLORS.len()])
+            .unwrap_or(0xFDCC02);
+        self.begin_switch(PendingSwitch::Activate(id.to_string()), tint, cx);
     }
 
     /// Back to quick tasks: no workspace active, the launch checkout in
@@ -4344,13 +4464,108 @@ impl GlassPreview {
         if self.active_workspace.is_none() {
             return;
         }
-        self.active_workspace = None;
+        window.focus(&self.composer_focus);
+        // Quick tasks wear the brand yellow, the palette's first colour.
+        self.begin_switch(PendingSwitch::QuickTasks, 0xFDCC02, cx);
+    }
+
+    /// Start the dissolve toward `pending`, tinted with the
+    /// destination's colour. A dissolve already running is finished
+    /// instantly first, so the visible context never lags two switches
+    /// behind the rail. Under reduced motion there is no wave at all:
+    /// the switch applies immediately, as it did before the effect.
+    fn begin_switch(&mut self, pending: PendingSwitch, tint: u32, cx: &mut Context<Self>) {
+        self.finish_dissolve_now(cx);
+        if calm() {
+            self.apply_switch(pending, cx);
+            cx.notify();
+            return;
+        }
+        self.dissolve_gen += 1;
+        let gen = self.dissolve_gen;
+        self.dissolve = Some(Dissolve {
+            started: Instant::now(),
+            tint,
+            pending,
+            swapped: false,
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(DISSOLVE_STEP).await;
+            match this.update(cx, |this, cx| this.step_dissolve(gen, cx)) {
+                Ok(true) => {}
+                _ => break,
+            }
+        })
+        .detach();
+    }
+
+    /// One timer step of the running dissolve: apply the pending switch
+    /// at the coverage peak, clear the overlay at the end. Returns
+    /// false when the timer loop should stop — finished, superseded by
+    /// a newer switch, or no dissolve running.
+    fn step_dissolve(&mut self, gen: usize, cx: &mut Context<Self>) -> bool {
+        if gen != self.dissolve_gen {
+            return false;
+        }
+        let Some(dissolve) = &self.dissolve else {
+            return false;
+        };
+        let elapsed = dissolve.started.elapsed();
+        if !dissolve.swapped && elapsed >= DISSOLVE_COVER {
+            let pending = dissolve.pending.clone();
+            self.apply_switch(pending, cx);
+            if let Some(dissolve) = &mut self.dissolve {
+                dissolve.swapped = true;
+            }
+            cx.notify();
+            return true;
+        }
+        if elapsed >= DISSOLVE_TOTAL {
+            self.dissolve = None;
+            cx.notify();
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    /// Complete a running dissolve synchronously: apply its pending
+    /// switch if the peak has not reached it yet, and drop the overlay.
+    fn finish_dissolve_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(dissolve) = self.dissolve.take() {
+            if !dissolve.swapped {
+                self.apply_switch(dissolve.pending, cx);
+            }
+        }
+    }
+
+    /// The state mutation of a context switch, with no timing: set the
+    /// active workspace, persist, retarget the repo snapshot, refresh
+    /// the index, and settle the open chat into the new context. The
+    /// guards keep a stale pending switch (its workspace deleted
+    /// mid-dissolve) a no-op.
+    fn apply_switch(&mut self, pending: PendingSwitch, cx: &mut Context<Self>) {
+        match pending {
+            PendingSwitch::Activate(id) => {
+                if self.active_workspace.as_deref() == Some(id.as_str())
+                    || !self.workspaces.iter().any(|workspace| workspace.id == id)
+                {
+                    return;
+                }
+                self.active_workspace = Some(id);
+            }
+            PendingSwitch::QuickTasks => {
+                if self.active_workspace.is_none() {
+                    return;
+                }
+                self.active_workspace = None;
+            }
+        }
         self.persist_workspaces();
         self.retarget_repo(cx);
         self.refresh_workspace_index(cx);
         self.settle_context_chat();
-        window.focus(&self.composer_focus);
-        cx.notify();
     }
 
     fn delete_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -4713,6 +4928,10 @@ impl Render for GlassPreview {
             .count();
         let session_map = self.session_map;
         let web_search = self.web_search;
+        let dissolve = self
+            .dissolve
+            .as_ref()
+            .map(|dissolve| (dissolve.started, dissolve.tint));
         // The status bar names the active workspace; with none active it
         // falls back to the checkout folder name, as before.
         let workspace = self
@@ -4873,6 +5092,7 @@ impl Render for GlassPreview {
                                                 .clamp(0.82, 1.0),
                                             web_search,
                                             attachments: attachments.clone(),
+                                            dissolve,
                                         },
                                         cx,
                                     ))
@@ -6058,6 +6278,57 @@ struct ConversationState {
     map_scale: f32,
     web_search: bool,
     attachments: Vec<Attachment>,
+    /// The running workspace-switch dissolve as (start, tint): the
+    /// thread region wears the overlay while it is `Some`.
+    dissolve: Option<(Instant, u32)>,
+}
+
+/// The pixel-dissolve overlay for a workspace switch: ONE canvas over
+/// the thread region painting the wave's cells as quads — never a grid
+/// of divs. It takes no input and exists only for the transition's
+/// 700 ms; the timer that steps it lives in `begin_switch`.
+fn dissolve_overlay(started: Instant, tint: u32) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, _prepaint, window, _cx| {
+            let phase = (started.elapsed().as_secs_f32() / DISSOLVE_TOTAL.as_secs_f32()).min(1.0);
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let (cols, rows, pitch) = dissolve_grid(width, height);
+            if cols == 0 || rows == 0 {
+                return;
+            }
+            for row in 0..rows {
+                for col in 0..cols {
+                    let d = dissolve_coord(col as f32 / cols as f32, row as f32 / rows as f32)
+                        + dissolve_jitter(col, row);
+                    let level = dissolve_level(dissolve_cell_alpha(d, phase));
+                    if level <= 0.0 {
+                        continue;
+                    }
+                    // Near-opaque at full cover so the swap underneath
+                    // stays hidden; the stepped levels keep the
+                    // dot-matrix character.
+                    let alpha = (level * 235.0) as u8;
+                    let cell = Bounds::new(
+                        point(
+                            bounds.origin.x + px(col as f32 * pitch),
+                            bounds.origin.y + px(row as f32 * pitch),
+                        ),
+                        gpui::Size {
+                            width: px(pitch + 0.5),
+                            height: px(pitch + 0.5),
+                        },
+                    );
+                    window.paint_quad(fill(cell, veil(tint, alpha)));
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 fn conversation(
@@ -6095,6 +6366,7 @@ fn conversation(
         map_scale,
         web_search,
         attachments,
+        dissolve,
     } = state;
     let blank = matches!(chat.kind, ChatKind::New) && sent.is_empty();
     div()
@@ -6216,7 +6488,14 @@ fn conversation(
                             linear_color_stop(panel_bottom_fade(0x00), 0.0),
                             linear_color_stop(panel_bottom_fade(0xFF), 1.0),
                         )),
-                ),
+                )
+                // A workspace switch dissolves through this overlay: it
+                // covers the thread while the wave is up and is gone the
+                // moment the wave recedes, so it never outlives the
+                // transition it decorates.
+                .when_some(dissolve, |this, (started, tint)| {
+                    this.child(dissolve_overlay(started, tint))
+                }),
         )
         // The luminous halo lives at the panel's very bottom edge, behind
         // the composer card, instead of floating at the thread boundary.
@@ -12946,6 +13225,92 @@ mod tests {
         // A missing folder scans as empty, never an error.
         assert!(scan_workspace_files(&[root.join("gone")]).is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dissolve_grid_stays_inside_the_cell_budget() {
+        // A typical thread region at the default window size, a small
+        // panel, and two extreme aspect ratios all fit the cap, and
+        // the pitch never drops below the 12px minimum.
+        for (width, height) in [
+            (1000.0, 760.0),
+            (320.0, 200.0),
+            (4000.0, 200.0),
+            (200.0, 4000.0),
+            (2560.0, 1440.0),
+        ] {
+            let (cols, rows, pitch) = dissolve_grid(width, height);
+            assert!(
+                cols * rows <= DISSOLVE_MAX_CELLS,
+                "{width}x{height} made {} cells",
+                cols * rows
+            );
+            assert!(pitch >= DISSOLVE_MIN_PITCH);
+            assert!(cols > 0 && rows > 0);
+        }
+        // An empty region has no grid at all.
+        assert_eq!(dissolve_grid(0.0, 100.0).0, 0);
+        assert_eq!(dissolve_grid(100.0, 0.0).1, 0);
+    }
+
+    #[test]
+    fn dissolve_wave_covers_then_recedes_in_sweep_order() {
+        // Every cell — jitter included — is untouched at the start and
+        // at the end, and fully covered at the swap peak.
+        for col in [0usize, 7, 40, 83] {
+            for row in [0usize, 5, 31, 62] {
+                let d = dissolve_coord(col as f32 / 84.0, row as f32 / 63.0)
+                    + dissolve_jitter(col, row);
+                assert_eq!(
+                    dissolve_cell_alpha(d, 0.0),
+                    0.0,
+                    "cell {col},{row} lit early"
+                );
+                assert_eq!(
+                    dissolve_cell_alpha(d, DISSOLVE_COVER_FRAC),
+                    1.0,
+                    "cell {col},{row} not covered at the peak"
+                );
+                assert_eq!(
+                    dissolve_cell_alpha(d, 1.0),
+                    0.0,
+                    "cell {col},{row} left lit"
+                );
+            }
+        }
+        // The wavefront travels: mid-cover, the leading edge is more
+        // covered than the trailing edge; mid-reveal it has flipped.
+        let mid_cover = DISSOLVE_COVER_FRAC / 2.0;
+        assert!(dissolve_cell_alpha(0.1, mid_cover) > dissolve_cell_alpha(0.9, mid_cover));
+        let mid_reveal = (1.0 + DISSOLVE_COVER_FRAC) / 2.0;
+        assert!(dissolve_cell_alpha(0.1, mid_reveal) < dissolve_cell_alpha(0.9, mid_reveal));
+        // The front itself moves monotonically through each leg.
+        let mut last = f32::MIN;
+        for step in 0..=10 {
+            let front = dissolve_front(step as f32 / 10.0);
+            assert!(front > last, "front stalled at step {step}");
+            last = front;
+        }
+    }
+
+    #[test]
+    fn dissolve_paint_levels_are_quantized() {
+        for step in 0..=20 {
+            let level = dissolve_level(step as f32 / 20.0);
+            let snapped = level * DISSOLVE_LEVELS;
+            assert_eq!(snapped, snapped.round(), "{level} is not a whole step");
+            assert!((0.0..=1.0).contains(&level));
+        }
+        assert_eq!(dissolve_level(0.0), 0.0);
+        assert_eq!(dissolve_level(1.0), 1.0);
+        // Jitter never escapes its band and is stable per cell.
+        for col in 0..12 {
+            for row in 0..12 {
+                let jitter = dissolve_jitter(col, row);
+                assert!(jitter.abs() <= DISSOLVE_JITTER);
+                assert_eq!(jitter, dissolve_jitter(col, row));
+            }
+        }
     }
 
     #[test]
