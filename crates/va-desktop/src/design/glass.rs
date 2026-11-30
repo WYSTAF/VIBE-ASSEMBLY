@@ -2240,7 +2240,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         name: "OpenAI",
         base_url: "https://api.openai.com/v1",
         keyless: false,
-        icon: PresetIcon::Monogram("O", 0x111111, 0xFFFFFF),
+        icon: PresetIcon::TiledBrand("brand-openai", 0x111111, 0xFFFFFF, 1.0),
     },
     ProviderPreset {
         id: "anthropic",
@@ -2254,14 +2254,14 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         name: "DeepSeek",
         base_url: "https://api.deepseek.com/v1",
         keyless: false,
-        icon: PresetIcon::Monogram("D", 0x4D6BFE, 0xFFFFFF),
+        icon: PresetIcon::TiledBrand("brand-deepseek", 0x4D6BFE, 0xFFFFFF, 1.0),
     },
     ProviderPreset {
         id: "openrouter",
         name: "OpenRouter",
         base_url: "https://openrouter.ai/api/v1",
         keyless: false,
-        icon: PresetIcon::Monogram("O", 0x7C5CFC, 0xFFFFFF),
+        icon: PresetIcon::TiledBrand("brand-openrouter", 0x7C5CFC, 0xFFFFFF, 1.0),
     },
     ProviderPreset {
         id: "gemini",
@@ -2275,7 +2275,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         name: "xAI Grok",
         base_url: "https://api.x.ai/v1",
         keyless: false,
-        icon: PresetIcon::Monogram("X", 0x111111, 0xFFFFFF),
+        icon: PresetIcon::TiledBrand("brand-xai", 0x111111, 0xFFFFFF, 1.0),
     },
     ProviderPreset {
         id: "mistral",
@@ -2289,21 +2289,21 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         name: "Groq",
         base_url: "https://api.groq.com/openai/v1",
         keyless: false,
-        icon: PresetIcon::Monogram("G", 0xF55036, 0xFFFFFF),
+        icon: PresetIcon::TiledBrand("brand-groq", 0xF55036, 0xFFFFFF, 1.0),
     },
     ProviderPreset {
         id: "ollama",
         name: "Ollama",
         base_url: "http://localhost:11434/v1",
         keyless: true,
-        icon: PresetIcon::Monogram("O", 0x374151, 0xFFFFFF),
+        icon: PresetIcon::TiledBrand("brand-ollama", 0x374151, 0xFFFFFF, 1.0),
     },
     ProviderPreset {
         id: "lmstudio",
         name: "LM Studio",
         base_url: "http://localhost:1234/v1",
         keyless: true,
-        icon: PresetIcon::Monogram("L", 0x2E6BE6, 0xFFFFFF),
+        icon: PresetIcon::TiledBrand("brand-lmstudio", 0x2E6BE6, 0xFFFFFF, 1.0),
     },
 ];
 
@@ -13033,6 +13033,31 @@ mod tests {
                 2.0
             ))
         );
+        // The seven presets sourced from Simple Icons / Lobe Icons carry
+        // their real glyphs on the tile colours their monograms used.
+        for (id, asset) in [
+            ("openai", "brand-openai"),
+            ("deepseek", "brand-deepseek"),
+            ("openrouter", "brand-openrouter"),
+            ("xai", "brand-xai"),
+            ("groq", "brand-groq"),
+            ("ollama", "brand-ollama"),
+            ("lmstudio", "brand-lmstudio"),
+        ] {
+            match preset_by_id(id).map(|preset| preset.icon) {
+                Some(PresetIcon::TiledBrand(name, ..)) => assert_eq!(name, asset),
+                other => panic!("preset {id} should carry {asset}, got {other:?}"),
+            }
+        }
+        // Only the two router presets with no clean logo source anywhere
+        // still stand in as monograms.
+        let monograms: Vec<&str> = PROVIDER_PRESETS
+            .iter()
+            .chain(ROUTER_PRESETS)
+            .filter(|preset| matches!(preset.icon, PresetIcon::Monogram(..)))
+            .map(|preset| preset.id)
+            .collect();
+        assert_eq!(monograms, vec!["9router", "omniroute"]);
     }
 
     #[test]
