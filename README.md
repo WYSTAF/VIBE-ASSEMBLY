@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 354 tests passing, clippy clean with `-D warnings`, both
+**Current status:** 398 tests passing, clippy clean with `-D warnings`, both
 release binaries build. GitHub Actions runs the full workspace on Windows and
 the core/harness/CLI crates on headless Linux. There is no browser runtime,
 webview, or Node/npm toolchain.
@@ -154,9 +154,38 @@ the Session, Changes, Editor, and History drawer on hover. Opening a section
 never pins it; only the drawer header's Pin chip (or its keyboard handler)
 keeps it open. The drawer runs to the bottom of the window and card text stops
 clear of the nav capsule, so counts, chevrons, and inline links stay readable
-and clickable. The model pill opens a small model menu, and the circular 52px
-context indicator shows the used window at a glance. Router `daily-free` and
+and clickable. The model pill opens a small model menu, and the context arc at the foot of
+the nav blade — which expands into a full ring with a percentage label on
+hover — shows the used window at a glance. Router `daily-free` and
 `free` combos appear first as Daily Free with honest `$0` chain labels.
+
+The rail also carries **Workspaces**: named project containers, each bound to
+one or more source folders with a colour from an eight-colour palette, created
+from the New Workspace sheet (name, folders, colour, optional file index).
+Activating a workspace retargets the repository snapshot to its first folder,
+scopes the chat list to that workspace's chats, and shows the workspace name
+in the status bar; chats with no workspace live under **Quick Tasks**, for
+no-setup work. Deleting a workspace never deletes its chats — they become
+quick tasks. Switching workspaces plays a pixel dot-dissolve over the
+conversation region, tinted with the destination workspace's colour: a single
+canvas element, timer-stepped at ~30 steps per second for 700 ms with the
+content swapping at peak coverage, and skipped entirely when reduced motion
+is on. The optional index is a bounded scan (skips `.git` / `target` /
+`node_modules`, capped at 2,000 files) whose count shows in the rail footer.
+
+The model menu's **+** opens **Add Provider**. Thirteen presets with real
+brand icons (OpenAI, Anthropic, DeepSeek, OpenRouter, Google Gemini, xAI,
+Mistral, Groq, Ollama, LM Studio, plus the Vibe Router, 9Router, and
+OmniRoute routers) prefill the provider name and base URL; one form takes
+name, base URL, API key (always masked), and model ID, plus the thinking
+levels the model supports. A segmented protocol toggle selects the OpenAI or
+Anthropic wire format, with smart detection from the URL or key prefix
+(`anthropic.com` or an `sk-ant-` key means Anthropic) that never overrides a
+manual choice. Custom providers persist in `preferences.conf` and run live:
+`http` endpoints directly, and `https` endpoints on Windows through the
+operating system's WinHTTP TLS stack (other platforms fail closed to the
+offline mock). The Anthropic format speaks the native Messages API
+(`x-api-key` + `anthropic-version`), not a compatibility shim.
 
 The titlebar sun/moon toggle rewrites the palette across the canvas, panes,
 drawer, composer, nav, and shadows. The choice is stored in
@@ -317,13 +346,20 @@ output list `--json` in their `--help` (for example `up`, `repomap`, `diagnose`,
 
 ## Thinking effort
 
-`run` and `prompt` accept `--effort auto|low|medium|high|xhigh` (default
-`auto`). The Liquid Glass thinking ladder maps to the same levels
-(Auto/Fast/Balanced/Deep/Max) and persists per model in
+`run` and `prompt` accept `--effort auto|minimal|low|medium|high|xhigh`
+(default `auto`). In Liquid Glass, the model menu's thinking control is a
+stepped slider with an Auto orb, and the ladder it offers is per model:
+`va-core`'s supported ladder for that model family (Minimal through Max), so
+a model with no thinking support shows no slider at all. Capability data
+wins over the built-in table, in this order: the levels declared for a
+custom provider, then the Router's per-model `effort_levels` from
+`/v1/models`, then — for Router combos — the intersection of the member
+models' ladders. The choice persists per model in
 `%APPDATA%\Vibe Assembly\preferences.conf`. Unsupported levels coerce down
 honestly: fast-tier models (mini/nano/flash/...) omit `reasoning_effort`
-entirely, and Max falls back to Deep unless the model class supports it. The
-model pill shows the coerced effective level.
+entirely, Minimal rises to Fast outside the newest OpenAI families, and Max
+falls back to Deep unless the model class supports it. The model pill shows
+the coerced effective level.
 
 ## Language lens
 
@@ -414,6 +450,10 @@ latency are read from `X-Vibe-Router-Cost-Micros` / `X-VR-Cost-Micros` and the
 matching latency headers, then recorded in the session DAG. Vibe Local turns
 also report `X-Vibe-Local-Tok-Per-Sec` and `X-Vibe-Local-Backend`
 (`vulkan|cuda|cpu`) with zero cost.
+
+The Router's capability annotations are consumed, not just its model ids:
+the per-model `effort_levels` and combo member lists advertised on
+`/v1/models` feed the desktop's thinking ladders (see Thinking effort).
 
 Credential discovery is environment-first. If no environment credential is
 configured, Assembly still checks legacy local token-file locations for
@@ -516,7 +556,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`, and
 `va-cli` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **354 tests passing**, clippy clean, both release binaries
+Current workspace: **398 tests passing**, clippy clean, both release binaries
 built. GitHub Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI crates. The live HTTP planner is tested against a local mock
 OpenAI-compatible TCP server; unit tests cover compaction, think-trace eviction,
@@ -527,8 +567,10 @@ pre-click/click timing, trail cap/decay/reduced motion/idle, kill-switch,
 premultiplied BGRA invariant, cursor/ring/trail emission), and the desktop
 workbench (real block hashes, mode/language/model cycling, read-only Chat, dock
 toggles, composer submission, curated and dictionary-backed prompt typo
-detection, persisted theme preferences, search filtering/ranking, and drawer
-reveal math).
+detection, persisted theme preferences, search filtering/ranking, drawer
+reveal math, workspace switching with per-context chat filtering,
+custom-provider presets with protocol detection, Anthropic/OpenAI
+direct-endpoint wire formats, and the pixel-dissolve wave math).
 
 ## Troubleshooting
 
