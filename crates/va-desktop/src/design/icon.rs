@@ -3,7 +3,7 @@
 //! GPUI paints an SVG as an alpha mask in `style.text.color`, so every icon
 //! must be given an explicit `.text_color()` or it renders nothing.
 
-use gpui::{px, svg, Rgba, SharedString, Styled, Svg};
+use gpui::{img, px, svg, Img, Rgba, SharedString, Styled, Svg};
 
 macro_rules! icon_set {
     ($($name:literal),* $(,)?) => {
@@ -16,6 +16,7 @@ macro_rules! icon_set {
 icon_set!(
     "arrow-up",
     "braces",
+    "brand-9router",
     "brand-anthropic",
     "brand-deepseek",
     "brand-gemini",
@@ -23,6 +24,7 @@ icon_set!(
     "brand-lmstudio",
     "brand-mistral",
     "brand-ollama",
+    "brand-omniroute",
     "brand-openai",
     "brand-openrouter",
     "brand-vibe-router",
@@ -99,6 +101,15 @@ pub fn icon(name: &'static str, size: f32, color: Rgba) -> Svg {
         .size(px(size))
         .flex_shrink_0()
         .text_color(color)
+}
+
+/// A full-colour artwork rendered as an image instead of an alpha mask,
+/// for app icons that ship with their own ground baked in. The caller
+/// clips it to the tile (the tile's corner radius does the rounding).
+pub fn icon_img(name: &'static str, size: f32) -> Img {
+    img(format!("{PREFIX}{name}{SUFFIX}"))
+        .size(px(size))
+        .flex_shrink_0()
 }
 
 /// An icon at an explicit width and height, for artwork whose canvas is

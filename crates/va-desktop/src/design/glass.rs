@@ -28,7 +28,7 @@ use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::router_client::{GatewayModel, WireFormat};
 
 use crate::branding;
-use crate::design::icon::{icon, icon_wide};
+use crate::design::icon::{icon, icon_img, icon_wide};
 use crate::spell;
 use crate::state::WorkbenchState;
 use crate::theme;
@@ -2414,8 +2414,8 @@ fn merge_discovered_models(
 }
 
 /// How a preset's tile shows its mark: a real brand glyph from the icon
-/// set, or a temporary monogram tile standing in until an owner-drawn SVG
-/// lands (the monogram presets are listed in the changelog).
+/// set, a full-colour app icon with its own ground baked in, or a
+/// monogram tile (the local sources' family tiles, by design).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PresetIcon {
     Brand(&'static str),
@@ -2423,6 +2423,10 @@ enum PresetIcon {
     /// glyph colour, canvas aspect width/height). For artwork that ships
     /// without its own ground — the tile supplies it.
     TiledBrand(&'static str, u32, u32, f32),
+    /// A full-colour app icon whose artwork bakes its own ground
+    /// (gradient + rounded square), rendered as an image filling the
+    /// tile edge-to-edge; the tile's corner radius clips it.
+    AppIcon(&'static str),
     /// (letters, tile colour, letter colour)
     Monogram(&'static str, u32, u32),
 }
@@ -2520,19 +2524,23 @@ const ROUTER_PRESETS: &[ProviderPreset] = &[
         keyless: false,
         icon: PresetIcon::TiledBrand("brand-vibe-router", 0xFDCC02, 0x101010, 2.0),
     },
+    // The owner's supplied app icons: full-bleed artwork with the ground
+    // baked in (9Router: orange gradient rounded square + white nodes
+    // glyph; OmniRoute: red gradient rounded square + white nodes
+    // glyph), so they fill the tile as images instead of mask glyphs.
     ProviderPreset {
         id: "9router",
         name: "9Router",
         base_url: "http://localhost:20128/v1",
         keyless: false,
-        icon: PresetIcon::Monogram("9", 0x0EA5A4, 0xFFFFFF),
+        icon: PresetIcon::AppIcon("brand-9router"),
     },
     ProviderPreset {
         id: "omniroute",
         name: "OmniRoute",
         base_url: "http://localhost:20128/v1",
         keyless: false,
-        icon: PresetIcon::Monogram("O", 0x8B5CF6, 0xFFFFFF),
+        icon: PresetIcon::AppIcon("brand-omniroute"),
     },
 ];
 
@@ -7118,7 +7126,8 @@ fn thinking_section(
 }
 
 /// A preset's mark at tile size: a brand glyph, a brand glyph letterboxed
-/// on its own ground, or a temporary monogram tile.
+/// on its own ground, a full-colour app icon filling the tile, or a
+/// monogram tile.
 fn preset_tile(mark: PresetIcon, size: f32) -> Div {
     match mark {
         PresetIcon::Brand(name) => div()
@@ -7128,6 +7137,12 @@ fn preset_tile(mark: PresetIcon, size: f32) -> Div {
             .items_center()
             .justify_center()
             .child(icon(name, size - 2.0, ink_soft())),
+        PresetIcon::AppIcon(name) => div()
+            .size(px(size))
+            .flex_shrink_0()
+            .rounded(px(5.0))
+            .overflow_hidden()
+            .child(icon_img(name, size)),
         PresetIcon::TiledBrand(name, tile, glyph, aspect) => {
             let width = size + 6.0;
             div()
@@ -13966,6 +13981,7 @@ mod tests {
             let asset_name = match preset.icon {
                 PresetIcon::Brand(name) => Some(name),
                 PresetIcon::TiledBrand(name, ..) => Some(name),
+                PresetIcon::AppIcon(name) => Some(name),
                 PresetIcon::Monogram(..) => None,
             };
             if let Some(name) = asset_name {
@@ -14014,9 +14030,19 @@ mod tests {
                 other => panic!("preset {id} should carry {asset}, got {other:?}"),
             }
         }
-        // The two router presets with no clean logo source anywhere, and
-        // the two local sources (family tiles by design), stand in as
-        // monograms.
+        // The two router presets carry the owner's supplied full-colour
+        // app icons (ground baked in), rendered as images.
+        for (id, asset) in [
+            ("9router", "brand-9router"),
+            ("omniroute", "brand-omniroute"),
+        ] {
+            match preset_by_id(id).map(|preset| preset.icon) {
+                Some(PresetIcon::AppIcon(name)) => assert_eq!(name, asset),
+                other => panic!("preset {id} should carry app icon {asset}, got {other:?}"),
+            }
+        }
+        // Only the two local sources still stand in as monograms — their
+        // family tiles are by design, not placeholders.
         let monograms: Vec<&str> = PROVIDER_PRESETS
             .iter()
             .chain(ROUTER_PRESETS)
@@ -14024,10 +14050,7 @@ mod tests {
             .filter(|preset| matches!(preset.icon, PresetIcon::Monogram(..)))
             .map(|preset| preset.id)
             .collect();
-        assert_eq!(
-            monograms,
-            vec!["9router", "omniroute", "vibe-local", "unsloth"]
-        );
+        assert_eq!(monograms, vec!["vibe-local", "unsloth"]);
         // The Vibe Local preset points at the fixed default endpoint
         // va-core's local-node code defines — the two must never drift.
         let vibe_local_url = format!(
