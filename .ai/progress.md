@@ -4,6 +4,15 @@
 
 - **v2.0.0 Production Hardening and Feature Completion (ADR-018)**
 - Status: implementation complete; final verification gates green.
+- **v2.7.1 (2026-11-30):** polish wave - one shared `va_core::quiet_command`
+  (CREATE_NO_WINDOW) for every non-interactive desktop/harness spawn, so the
+  GUI-subsystem desktop never flashes a console; the Liquid Glass workspace
+  index feeds the command sheet's file results and the Editor drawer (real
+  files from disk, harness block-hash outlines), with clean swaps across
+  context switches and honest missing-folder reporting; ships the post-tag
+  brand artwork (new square icon + regenerated Windows ICO) and the
+  `init`/`doctor` seeding fix. Live WorkbenchState retargeting deferred to
+  v2.8.0. 411 tests in the workspace (6 new); no dependencies added.
 - **v2.7.0 (2026-11-27):** Computer Use Phases 3-4 foundation - cross-platform
   action protocol + fail-closed safety policy core in `va-harness`
   (`computer_use`), dry-run only: coordinate validation, per-app approval,
@@ -109,7 +118,11 @@
 ## Verification
 
 - `cargo fmt --all -- --check` - clean
-- `cargo clippy --workspace --all-targets -- -D warnings` - clean
-- `cargo test --workspace` - 323 passed, 0 failed
-- `cargo build --release` - both binaries produced
-- `vibe-assembly-desktop --overlay-demo` - full native sequence exited cleanly
+- `cargo clippy -p va-core -p va-harness -p va-cli --all-targets -- -D warnings` - clean
+  (Linux-local; the full-workspace Windows gate runs in CI); va-desktop
+  clippy warning count 52 vs a pristine baseline of 53
+- `cargo test --workspace` - 409 passed locally, 2 failed: only the
+  pre-existing sandbox UDP-discovery pair in va-core `local_node_test`,
+  identical on pristine 6d64dc3 and green in CI (411 total)
+- `cargo build --release -p va-cli` - `vibe-assembly 2.7.1`
+- `cargo check -p va-core -p va-harness --target x86_64-pc-windows-msvc` - clean

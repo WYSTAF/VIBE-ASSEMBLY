@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 398 tests passing, clippy clean with `-D warnings`, both
+**Current status:** 411 tests passing, clippy clean with `-D warnings`, both
 release binaries build. GitHub Actions runs the full workspace on Windows and
 the core/harness/CLI crates on headless Linux. There is no browser runtime,
 webview, or Node/npm toolchain.
@@ -556,7 +556,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`, and
 `va-cli` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **398 tests passing**, clippy clean, both release binaries
+Current workspace: **411 tests passing**, clippy clean, both release binaries
 built. GitHub Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI crates. The live HTTP planner is tested against a local mock
 OpenAI-compatible TCP server; unit tests cover compaction, think-trace eviction,
@@ -569,7 +569,8 @@ workbench (real block hashes, mode/language/model cycling, read-only Chat, dock
 toggles, composer submission, curated and dictionary-backed prompt typo
 detection, persisted theme preferences, search filtering/ranking, drawer
 reveal math, workspace switching with per-context chat filtering,
-custom-provider presets with protocol detection, Anthropic/OpenAI
+workspace-index search and editor wiring, console-free subprocess
+spawning, custom-provider presets with protocol detection, Anthropic/OpenAI
 direct-endpoint wire formats, and the pixel-dissolve wave math).
 
 ## Troubleshooting

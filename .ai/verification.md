@@ -1,6 +1,40 @@
 # Verification Record & Proven Baselines
 
-**Current feature proven:** v2.7.0 Computer Use Phases 3–4 foundation -
+**Current feature proven:** v2.7.1 polish wave - one shared
+`va_core::quiet_command` (CREATE_NO_WINDOW, `cfg(windows)`) on every
+non-interactive desktop/harness spawn; the Liquid Glass workspace index
+feeding the command sheet's file results and the Editor drawer (real files
+from disk, `segment_blocks` outlines with `short_hash` FNV-1a hashes);
+plus the shipped post-v2.7.0 brand artwork and `init`/`doctor` seeding fix.
+
+**Test suites and checks executed (v2.7.1, Linux-local; Windows full-workspace
+gates run in GitHub Actions CI):**
+
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo clippy -p va-core -p va-harness -p va-cli --all-targets -- -D warnings`
+- [x] `cargo clippy -p va-desktop --all-targets` - 52 warning lines vs a
+      pristine baseline of 53 (no new warnings; the two
+      `cloned_ref_to_slice_refs` hits in the new tests were fixed)
+- [x] `cargo test --workspace --no-fail-fast` - 409 passed; the only
+      failures are the 2 UDP-discovery tests in va-core `local_node_test`,
+      identical on pristine 6d64dc3 in this sandbox (UDP loopback
+      unavailable) and green in CI; 411 tests total
+- [x] `cargo check -p va-core -p va-harness --target x86_64-pc-windows-msvc` -
+      the `creation_flags` branch and the WinHTTP module type-check clean
+- [x] `cargo build --release -p va-cli` - `vibe-assembly 2.7.1`
+- [x] `git diff --check`
+- [x] Spawn audit - every `Command::new` in va-desktop/va-harness/va-core
+      classified: captured-output library spawns route through
+      `va_core::quiet_command`; the URL openers were already quiet on
+      Windows; no visible-terminal/editor spawn exists in these crates
+- [x] Workspace search - active-workspace files appear as results and the
+      fixture files are suppressed; quick tasks restore the built-in
+      results; switching workspaces swaps the file set (5 desktop tests)
+- [x] Workspace editor - an opened file's outline hashes equal
+      `segment_blocks` + `short_hash` of the file's real contents; a
+      missing folder yields an empty index and an error view, never a panic
+
+**Previous feature proven (v2.7.0):** Computer Use Phases 3–4 foundation -
 cross-platform action protocol (`ComputerAction`, `to_physical` fail-closed
 conversion, ReadOnly/Mutating tiering), fail-closed `SafetyPolicy`
 (AskEveryTime default, allowlists, credential/payment takeover, pre-flight,
@@ -166,4 +200,4 @@ Visual-only: no OS input injection.
 - State: `.ai/*.md` and `.ai/session.jsonl`
 - Router: local OpenAI-compatible HTTP gateway
 
-**Last date proven working:** 2026-11-24
+**Last date proven working:** 2026-11-30
