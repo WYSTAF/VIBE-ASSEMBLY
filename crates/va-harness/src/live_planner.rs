@@ -25,8 +25,8 @@ use serde_json::Value;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::parser::parse_active_task;
 use va_core::router_client::{
-    chat_completion, fetch_assignment_with_context, ChatMessage, RequestContext, RouterAuth,
-    RouterStatus,
+    anthropic_chat_completion, chat_completion, chat_completion_tls, fetch_assignment_with_context,
+    ChatMessage, RequestContext, RouterAuth, RouterStatus, WireFormat,
 };
 
 use crate::components::HarnessLayers;
@@ -67,6 +67,13 @@ pub struct LivePlannerConfig {
     pub context: ContextWindowConfig,
     /// Explicit task text from `vibe-assembly prompt/chat`.
     pub task_prompt: Option<String>,
+    /// Wire protocol of the endpoint: the router and local nodes speak
+    /// OpenAI chat completions; a direct Anthropic provider speaks the
+    /// Messages format (the desktop sets this from the saved provider).
+    pub wire_format: WireFormat,
+    /// Route the completion over HTTPS (WinHTTP) instead of raw TCP —
+    /// set for direct `https://` provider endpoints only.
+    pub tls: bool,
 }
 
 impl LivePlannerConfig {
@@ -91,6 +98,8 @@ impl LivePlannerConfig {
             max_tokens: None,
             context: ContextWindowConfig::default(),
             task_prompt: None,
+            wire_format: WireFormat::OpenAi,
+            tls: false,
         }
     }
 
@@ -421,18 +430,59 @@ impl LiveRouterPlanner {
                 is_retry: retried || !self.last_diagnostics.is_empty(),
                 reasoning_effort: self.config.reasoning_effort,
             };
-            match chat_completion(
-                &self.config.router_host,
-                self.config.router_port,
-                &self.config.router_path,
-                &self.config.auth,
-                &ctx,
-                &model,
-                &messages,
-                self.config.temperature,
-                self.config.max_tokens,
-                self.config.timeout_ms,
-            ) {
+            // The wire format selects the client: OpenAI chat completions
+            // for the router / local nodes / OpenAI-shaped providers, the
+            // Anthropic Messages client for direct Anthropic providers.
+            // `tls` picks the WinHTTP HTTPS transport in either case.
+            let completion = match self.config.wire_format {
+                WireFormat::Anthropic => {
+                    let key = self
+                        .config
+                        .auth
+                        .api_key
+                        .as_deref()
+                        .or(self.config.auth.bearer.as_deref())
+                        .unwrap_or("");
+                    anthropic_chat_completion(
+                        &self.config.router_host,
+                        self.config.router_port,
+                        &self.config.router_path,
+                        self.config.tls,
+                        key,
+                        &ctx,
+                        &model,
+                        &messages,
+                        self.config.temperature,
+                        self.config.max_tokens,
+                        self.config.timeout_ms,
+                    )
+                }
+                WireFormat::OpenAi if self.config.tls => chat_completion_tls(
+                    &self.config.router_host,
+                    self.config.router_port,
+                    &self.config.router_path,
+                    &self.config.auth,
+                    &ctx,
+                    &model,
+                    &messages,
+                    self.config.temperature,
+                    self.config.max_tokens,
+                    self.config.timeout_ms,
+                ),
+                WireFormat::OpenAi => chat_completion(
+                    &self.config.router_host,
+                    self.config.router_port,
+                    &self.config.router_path,
+                    &self.config.auth,
+                    &ctx,
+                    &model,
+                    &messages,
+                    self.config.temperature,
+                    self.config.max_tokens,
+                    self.config.timeout_ms,
+                ),
+            };
+            match completion {
                 Ok(result) => {
                     if let Some(cost) = result.telemetry.cost_micros {
                         self.last_cost_micros = cost;

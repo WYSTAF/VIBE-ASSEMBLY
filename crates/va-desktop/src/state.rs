@@ -364,12 +364,17 @@ pub struct WorkbenchState {
     /// when the router is offline; `None` routes through the router.
     pub local_endpoint: Option<String>,
     /// Base URL of the selected custom provider (model menu, Add Provider);
-    /// `Some` bypasses the router entirely for the prompt. Plain http only —
-    /// the transport is a raw TcpStream with no TLS, so https fails closed
-    /// in `planner_config` instead of leaking the model id to the router.
+    /// `Some` bypasses the router entirely for the prompt. http goes over
+    /// the raw TcpStream transport; https goes over WinHTTP on Windows
+    /// builds and fails closed to the offline mock elsewhere (see
+    /// `planner_config`) instead of leaking the model id to the router.
     pub direct_endpoint: Option<String>,
-    /// Per-model API key for the custom provider, sent as its Bearer token.
+    /// Per-model API key for the custom provider: its Bearer token for
+    /// OpenAI-shaped providers, its `x-api-key` for Anthropic ones.
     pub direct_api_key: Option<String>,
+    /// Wire protocol of the selected custom provider (OpenAI chat
+    /// completions vs Anthropic Messages); `None` means OpenAI.
+    pub direct_wire: Option<va_core::router_client::WireFormat>,
     /// Decode throughput reported by the last local completion.
     pub last_tok_per_sec: Option<f32>,
     /// Inference backend reported by the last local completion.
@@ -471,6 +476,7 @@ impl WorkbenchState {
             local_endpoint: None,
             direct_endpoint: None,
             direct_api_key: None,
+            direct_wire: None,
             last_tok_per_sec: None,
             last_backend: None,
             lock,
@@ -1070,20 +1076,51 @@ impl WorkbenchState {
         config.reasoning_effort = self.reasoning_effort;
         if let Some(endpoint) = &self.direct_endpoint {
             match parse_direct_target(endpoint) {
-                Some((host, port, prefix)) => {
+                Some((host, port, prefix, tls)) if !tls || cfg!(windows) => {
+                    // The provider's wire format picks the path and the
+                    // auth shape: Bearer + /chat/completions for OpenAI,
+                    // x-api-key (carried in the api_key slot) + /messages
+                    // for Anthropic. https rides the WinHTTP transport,
+                    // which exists on Windows builds — hence the guard:
+                    // elsewhere an https target falls through to the
+                    // fail-closed arm below.
+                    let kind = self
+                        .direct_wire
+                        .unwrap_or(va_core::router_client::WireFormat::OpenAi);
                     config.router_host = host;
                     config.router_port = port;
-                    config.router_path = format!("{prefix}/chat/completions");
-                    config.auth = va_core::router_client::RouterAuth {
-                        bearer: self.direct_api_key.clone(),
-                        api_key: None,
+                    config.router_path = match kind {
+                        va_core::router_client::WireFormat::Anthropic => {
+                            format!("{prefix}/messages")
+                        }
+                        va_core::router_client::WireFormat::OpenAi => {
+                            format!("{prefix}/chat/completions")
+                        }
                     };
+                    let direct_key = self.direct_api_key.clone();
+                    config.auth = match kind {
+                        va_core::router_client::WireFormat::Anthropic => {
+                            va_core::router_client::RouterAuth {
+                                bearer: None,
+                                api_key: direct_key,
+                            }
+                        }
+                        va_core::router_client::WireFormat::OpenAi => {
+                            va_core::router_client::RouterAuth {
+                                bearer: self.direct_api_key.clone(),
+                                api_key: None,
+                            }
+                        }
+                    };
+                    config.wire_format = kind;
+                    config.tls = tls;
                     config.offline_mock = false;
                 }
-                None => {
-                    // https or malformed: the raw-HTTP transport cannot
-                    // speak TLS, so fail closed to the offline mock rather
-                    // than sending a foreign model id to the router.
+                _ => {
+                    // Malformed — or https on a build without the WinHTTP
+                    // transport: fail closed to the offline mock rather
+                    // than sending a foreign model id to the router or
+                    // downgrading to plain HTTP.
                     config.offline_mock = true;
                 }
             }
@@ -2547,28 +2584,32 @@ fn parse_local_target(endpoint: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
-/// Parse a custom provider base URL into (host, port, path prefix). Only
-/// plain http parses — the transport has no TLS — so https and anything
-/// malformed fail closed to `None`. The port defaults to 80 and the path
-/// prefix (e.g. `/v1`) is preserved for the caller to append
-/// `/chat/completions` to.
-fn parse_direct_target(endpoint: &str) -> Option<(String, u16, String)> {
-    let rest = endpoint
-        .trim()
-        .strip_prefix("http://")?
-        .trim_end_matches('/');
+/// Parse a custom provider base URL into (host, port, path prefix, tls).
+/// Both schemes parse: http defaults to port 80 over the raw transport,
+/// https to 443 over WinHTTP (the caller fails closed on builds without
+/// it). Anything malformed fails closed to `None`. The path prefix (e.g.
+/// `/v1`) is preserved for the caller to append the wire format's route
+/// (`/chat/completions` or `/messages`) to.
+fn parse_direct_target(endpoint: &str) -> Option<(String, u16, String, bool)> {
+    let trimmed = endpoint.trim();
+    let (rest, tls) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (rest, true)
+    } else {
+        (trimmed.strip_prefix("http://")?, false)
+    };
+    let rest = rest.trim_end_matches('/');
     let (authority, prefix) = match rest.split_once('/') {
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, String::new()),
     };
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (host, port.parse::<u16>().ok()?),
-        None => (authority, 80),
+        None => (authority, if tls { 443 } else { 80 }),
     };
     if host.is_empty() || port == 0 {
         return None;
     }
-    Some((host.to_string(), port, prefix))
+    Some((host.to_string(), port, prefix, tls))
 }
 
 fn model_choices(root: &Path, current: &str) -> Vec<String> {
@@ -2665,6 +2706,7 @@ mod tests {
 
     use super::*;
     use crate::theme;
+    use va_core::router_client::WireFormat;
     use va_harness::patcher::hash_file;
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -2720,24 +2762,39 @@ mod tests {
     fn direct_targets_parse_and_fail_closed() {
         assert_eq!(
             parse_direct_target("http://localhost:1234/v1"),
-            Some(("localhost".to_string(), 1234, "/v1".to_string()))
+            Some(("localhost".to_string(), 1234, "/v1".to_string(), false))
         );
         assert_eq!(
             parse_direct_target("http://127.0.0.1:20128/v1"),
-            Some(("127.0.0.1".to_string(), 20128, "/v1".to_string()))
+            Some(("127.0.0.1".to_string(), 20128, "/v1".to_string(), false))
         );
         assert_eq!(
             parse_direct_target("http://example.com"),
-            Some(("example.com".to_string(), 80, String::new()))
+            Some(("example.com".to_string(), 80, String::new(), false))
         );
         assert_eq!(
             parse_direct_target("http://localhost:11434/v1/"),
-            Some(("localhost".to_string(), 11434, "/v1".to_string()))
+            Some(("localhost".to_string(), 11434, "/v1".to_string(), false))
         );
-        // https cannot be served by the raw-HTTP transport: fail closed.
-        assert_eq!(parse_direct_target("https://api.openai.com/v1"), None);
+        // https parses with the TLS flag and the 443 default port; the
+        // planner decides per platform whether it can serve it.
+        assert_eq!(
+            parse_direct_target("https://api.openai.com/v1"),
+            Some(("api.openai.com".to_string(), 443, "/v1".to_string(), true))
+        );
+        assert_eq!(
+            parse_direct_target("https://api.anthropic.com:8443/v1/"),
+            Some((
+                "api.anthropic.com".to_string(),
+                8443,
+                "/v1".to_string(),
+                true
+            ))
+        );
         assert_eq!(parse_direct_target("http://host:0/v1"), None);
+        assert_eq!(parse_direct_target("https://host:0/v1"), None);
         assert_eq!(parse_direct_target("http://:1234/v1"), None);
+        assert_eq!(parse_direct_target("ftp://example.com/v1"), None);
         assert_eq!(parse_direct_target("garbage"), None);
     }
 
@@ -2762,11 +2819,47 @@ mod tests {
         assert_eq!(config.model.as_deref(), Some("deepseek-chat"));
         assert_eq!(config.auth.bearer.as_deref(), Some("sk-test"));
 
-        // An https provider cannot be reached by the raw transport; the
-        // planner fails closed to the mock instead of using the router.
+        // An https provider rides the WinHTTP TLS transport: live on
+        // Windows builds, fail-closed to the mock on builds without it —
+        // never downgraded to plain HTTP and never sent to the router.
         state.direct_endpoint = Some("https://api.example.com/v1".to_string());
         let config = state.planner_config("hello");
-        assert!(config.offline_mock, "https direct targets fail closed");
+        #[cfg(windows)]
+        {
+            assert!(!config.offline_mock, "https is live via WinHTTP");
+            assert_eq!(config.router_host, "api.example.com");
+            assert_eq!(config.router_port, 443);
+            assert_eq!(config.router_path, "/v1/chat/completions");
+            assert!(config.tls);
+            assert_eq!(config.wire_format, WireFormat::OpenAi);
+            assert_eq!(config.auth.bearer.as_deref(), Some("sk-test"));
+        }
+        #[cfg(not(windows))]
+        assert!(config.offline_mock, "https fails closed without WinHTTP");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anthropic_direct_endpoint_uses_the_messages_route_and_key_slot() {
+        let dir = temp_workspace("anthropic-route");
+        let mut state = state_for(&dir);
+        state.router_endpoint = "127.0.0.1:1".to_string(); // provably offline
+        state.router_live = false;
+        state.set_model("claude-sonnet-4-5".to_string());
+        // http keeps the routing assertions platform-independent; the
+        // https variant only adds the tls flag (covered above).
+        state.direct_endpoint = Some("http://localhost:9999/v1".to_string());
+        state.direct_api_key = Some("sk-ant-test".to_string());
+        state.direct_wire = Some(WireFormat::Anthropic);
+
+        let config = state.planner_config("hello");
+        assert_eq!(config.router_path, "/v1/messages");
+        assert!(!config.offline_mock);
+        assert!(!config.tls);
+        assert_eq!(config.wire_format, WireFormat::Anthropic);
+        // The key rides the api_key slot (sent as x-api-key), never Bearer.
+        assert_eq!(config.auth.api_key.as_deref(), Some("sk-ant-test"));
+        assert_eq!(config.auth.bearer, None);
         let _ = fs::remove_dir_all(&dir);
     }
 

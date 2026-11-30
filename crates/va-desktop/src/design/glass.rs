@@ -25,7 +25,7 @@ use gpui::{
 };
 use va_core::local_node::LocalNodeStatus;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
-use va_core::router_client::GatewayModel;
+use va_core::router_client::{GatewayModel, WireFormat};
 
 use crate::branding;
 use crate::design::icon::{icon, icon_wide};
@@ -2275,6 +2275,9 @@ struct CustomProvider {
     /// Preset the provider was created from, kept only while the base URL
     /// still matches the preset's; drives the icon beside the model.
     preset: Option<String>,
+    /// Wire protocol the endpoint speaks (OpenAI chat completions or
+    /// Anthropic Messages), chosen in the form by toggle or detection.
+    api_kind: WireFormat,
 }
 
 /// Debug prints everything except the key, which stays masked even here.
@@ -2287,6 +2290,7 @@ impl std::fmt::Debug for CustomProvider {
             .field("model_id", &self.model_id)
             .field("levels", &self.levels)
             .field("preset", &self.preset)
+            .field("api_kind", &self.api_kind)
             .finish()
     }
 }
@@ -2478,6 +2482,12 @@ struct ProviderForm {
     selections: [InputSelection; PROVIDER_FIELDS],
     /// Toggle state parallel to `PROVIDER_LEVEL_EFFORTS`.
     levels: [bool; 5],
+    /// Protocol toggle: smart detection keeps this current while the URL
+    /// and key fields change, until the user picks a side explicitly.
+    api_kind: WireFormat,
+    /// True once the user clicked the protocol toggle this form session;
+    /// detection never overrides a manual choice afterwards.
+    api_kind_touched: bool,
     error: Option<String>,
 }
 
@@ -2530,6 +2540,31 @@ impl ProviderForm {
     }
 }
 
+/// Smart protocol detection for the Add Provider form, from the two
+/// signals a user naturally provides: the base URL and the key shape.
+/// Anthropic signals win first (an `sk-ant-` key also starts with `sk-`);
+/// `None` means neither side is indicated and the current kind stands.
+fn detect_api_kind(base_url: &str, key: &str) -> Option<WireFormat> {
+    if base_url.contains("anthropic.com") || key.starts_with("sk-ant-") {
+        return Some(WireFormat::Anthropic);
+    }
+    if base_url.contains("api.openai.com")
+        || (key.starts_with("sk-") && !key.starts_with("sk-ant-"))
+    {
+        return Some(WireFormat::OpenAi);
+    }
+    None
+}
+
+/// The kind the form should show now: detection re-evaluates on every
+/// field change, but never overrides a toggle the user set manually.
+fn resolve_api_kind(current: WireFormat, touched: bool, base_url: &str, key: &str) -> WireFormat {
+    if touched {
+        return current;
+    }
+    detect_api_kind(base_url, key).unwrap_or(current)
+}
+
 /// Fail-closed form validation: a name, an http(s) base URL with a host,
 /// and a model id are all required; the API key stays optional.
 fn validate_provider_form(form: &ProviderForm) -> Result<CustomProvider, String> {
@@ -2553,6 +2588,7 @@ fn validate_provider_form(form: &ProviderForm) -> Result<CustomProvider, String>
         model_id,
         levels: form.declared_levels(),
         preset: form.effective_preset().map(|preset| preset.id.to_string()),
+        api_kind: form.api_kind,
     })
 }
 
@@ -2679,6 +2715,11 @@ fn providers_to_json(providers: &[CustomProvider]) -> String {
         ));
         if let Some(preset) = &provider.preset {
             out.push_str(&format!(",\"preset\":\"{}\"", json_escape(preset)));
+        }
+        // Only the non-default kind is written, so blobs saved by older
+        // builds (and OpenAI providers saved now) stay byte-identical.
+        if provider.api_kind == WireFormat::Anthropic {
+            out.push_str(",\"api_kind\":\"anthropic\"");
         }
         out.push('}');
     }
@@ -2835,6 +2876,9 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
     let mut model_id = None;
     let mut levels: Vec<ThinkingLevel> = Vec::new();
     let mut preset = None;
+    // Blobs written before the protocol toggle have no api_kind field;
+    // they were all OpenAI-shaped, so that is the default.
+    let mut api_kind = WireFormat::OpenAi;
     if !cursor.eat(b'}') {
         loop {
             let key = cursor.string()?;
@@ -2846,6 +2890,13 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
                 "base_url" => base_url = Some(cursor.string()?),
                 "api_key" => saved_key = Some(cursor.string()?),
                 "model_id" => model_id = Some(cursor.string()?),
+                "api_kind" => {
+                    // Unknown values fall back to OpenAI rather than
+                    // dropping the provider.
+                    if cursor.string()?.as_str() == "anthropic" {
+                        api_kind = WireFormat::Anthropic;
+                    }
+                }
                 "preset" => {
                     if cursor.peek() == Some(b'n') {
                         cursor.literal("null")?;
@@ -2909,6 +2960,7 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
         // A preset id that no longer exists keeps the provider but loses
         // the (meaningless) icon link.
         preset: preset.filter(|id| preset_by_id(id).is_some()),
+        api_kind,
     })
 }
 
@@ -3607,6 +3659,10 @@ impl GlassPreview {
                 // Typing supersedes the last validation error.
                 if self.provider_form.field(field) != previous {
                     self.provider_form.error = None;
+                    // URL/key edits re-run protocol detection (a manual
+                    // toggle choice is never overridden — see
+                    // `resolve_api_kind`).
+                    self.sync_provider_kind();
                 }
             }
             InputTarget::Workspace => {
@@ -3822,20 +3878,23 @@ impl GlassPreview {
                 } else {
                     None
                 };
-                // Custom providers bypass the router: their base URL and
-                // per-model key go straight to the workbench.
+                // Custom providers bypass the router: their base URL,
+                // per-model key and wire protocol go straight to the
+                // workbench.
                 if choice.custom {
                     live.direct_endpoint = choice.endpoint.clone();
-                    let found = self
+                    let provider = self
                         .custom_providers
                         .iter()
-                        .find(|provider| provider.model_id == choice.id)
+                        .find(|provider| provider.model_id == choice.id);
+                    live.direct_api_key = provider
                         .map(|provider| provider.key.clone())
                         .filter(|value| !value.is_empty());
-                    live.direct_api_key = found;
+                    live.direct_wire = provider.map(|provider| provider.api_kind);
                 } else {
                     live.direct_endpoint = None;
                     live.direct_api_key = None;
+                    live.direct_wire = None;
                 }
             }
             live.reasoning_effort = self.thinking.effort();
@@ -4203,6 +4262,15 @@ impl GlassPreview {
         form.preset = Some(preset.id.to_string());
         form.name = preset.name.to_string();
         form.base_url = preset.base_url.to_string();
+        // A preset implies its protocol: Anthropic speaks Messages,
+        // every other preset speaks OpenAI chat completions. This is a
+        // detection input, not a manual toggle — later URL/key edits may
+        // still re-detect until the user picks a side explicitly.
+        form.api_kind = if preset.id == "anthropic" {
+            WireFormat::Anthropic
+        } else {
+            WireFormat::OpenAi
+        };
         form.error = None;
         // Prefilled fields park their carets at the end of the text.
         for field in [PROVIDER_FIELD_NAME, PROVIDER_FIELD_URL] {
@@ -4222,6 +4290,25 @@ impl GlassPreview {
         if let Some(on) = self.provider_form.levels.get_mut(index) {
             *on = !*on;
         }
+        cx.notify();
+    }
+
+    /// Re-run smart protocol detection after a URL/key edit.
+    fn sync_provider_kind(&mut self) {
+        let form = &mut self.provider_form;
+        form.api_kind = resolve_api_kind(
+            form.api_kind,
+            form.api_kind_touched,
+            &form.base_url,
+            &form.key,
+        );
+    }
+
+    /// The protocol toggle: an explicit user choice that detection will
+    /// not override for the rest of this form session.
+    fn set_provider_kind(&mut self, kind: WireFormat, cx: &mut Context<Self>) {
+        self.provider_form.api_kind = kind;
+        self.provider_form.api_kind_touched = true;
         cx.notify();
     }
 
@@ -6973,6 +7060,63 @@ fn provider_level_label(effort: ReasoningEffort) -> &'static str {
     }
 }
 
+/// The protocol segmented toggle: one form, two wire formats. Detection
+/// keeps the selection current while the URL/key fields change; clicking
+/// a side is a manual choice detection no longer overrides.
+fn provider_kind_toggle(form: &ProviderForm, cx: &mut Context<GlassPreview>) -> Div {
+    let options = [
+        (WireFormat::OpenAi, "OpenAI"),
+        (WireFormat::Anthropic, "Anthropic"),
+    ];
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            div()
+                .px(px(2.0))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink_muted())
+                .child("PROTOCOL"),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(4.0))
+                .children(options.iter().enumerate().map(|(index, (kind, label))| {
+                    let kind = *kind;
+                    let on = form.api_kind == kind;
+                    div()
+                        .id(("glass-provider-kind", index))
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if on {
+                            brand_line()
+                        } else {
+                            panel_border_soft()
+                        })
+                        .bg(if on { brand_tint() } else { tint(0x0A) })
+                        .cursor_pointer()
+                        .hover(|style| style.bg(hover_wash()))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.set_provider_kind(kind, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if on { brand_text() } else { ink_muted() })
+                                .child(*label),
+                        )
+                })),
+        )
+}
+
 fn provider_level_chips(form: &ProviderForm, cx: &mut Context<GlassPreview>) -> Div {
     div()
         .flex()
@@ -7134,6 +7278,7 @@ fn provider_form_view(
             entity,
             cx,
         ))
+        .child(provider_kind_toggle(form, cx))
         .child(provider_level_chips(form, cx))
         .when_some(form.error.clone(), |this, error| {
             this.child(
@@ -12985,6 +13130,7 @@ mod tests {
             model_id: model_id.to_string(),
             levels,
             preset: preset.map(str::to_string),
+            api_kind: WireFormat::OpenAi,
         }
     }
 
@@ -13061,12 +13207,24 @@ mod tests {
                 model_id: "model-one".to_string(),
                 levels: vec![ThinkingLevel::Minimal, ThinkingLevel::Max],
                 preset: Some("gemini".to_string()),
+                api_kind: WireFormat::Anthropic,
             },
             custom_provider("model-two", vec![], None),
         ];
         let json = providers_to_json(&providers);
         assert!(!json.contains('\n'), "the prefs value stays on one line");
+        // The Anthropic kind is written explicitly; the OpenAI default
+        // writes nothing, keeping older blobs byte-identical.
+        assert!(json.contains("\"api_kind\":\"anthropic\""));
+        assert_eq!(json.matches("api_kind").count(), 1);
         assert_eq!(parse_custom_providers(&json), providers);
+        // A blob written before the protocol toggle has no api_kind and
+        // parses as OpenAI.
+        let legacy = parse_custom_providers(
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\",\"levels\":[]}]",
+        );
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].api_kind, WireFormat::OpenAi);
         // Malformed blobs fail closed to no providers at all.
         assert!(parse_custom_providers("").is_empty());
         assert!(parse_custom_providers("not json").is_empty());
@@ -13083,6 +13241,88 @@ mod tests {
             vec![ThinkingLevel::Fast, ThinkingLevel::Max]
         );
         assert_eq!(parsed[0].preset, None);
+    }
+
+    #[test]
+    fn api_kind_detection_reads_the_url_and_key_signals() {
+        // Anthropic signals.
+        assert_eq!(
+            detect_api_kind("https://api.anthropic.com/v1", ""),
+            Some(WireFormat::Anthropic)
+        );
+        assert_eq!(
+            detect_api_kind("http://localhost:9999/v1", "sk-ant-api03-x"),
+            Some(WireFormat::Anthropic)
+        );
+        // Anthropic wins when both sides show a signal (sk-ant- also
+        // starts with sk-).
+        assert_eq!(
+            detect_api_kind("https://api.openai.com/v1", "sk-ant-api03-x"),
+            Some(WireFormat::Anthropic)
+        );
+        // OpenAI signals.
+        assert_eq!(
+            detect_api_kind("https://api.openai.com/v1", ""),
+            Some(WireFormat::OpenAi)
+        );
+        assert_eq!(
+            detect_api_kind("http://localhost:9999/v1", "sk-proj-x"),
+            Some(WireFormat::OpenAi)
+        );
+        // No signal: detection stays out of the way.
+        assert_eq!(detect_api_kind("https://api.deepseek.com/v1", ""), None);
+        assert_eq!(detect_api_kind("http://localhost:11434/v1", ""), None);
+    }
+
+    #[test]
+    fn api_kind_manual_toggle_is_never_overridden_by_detection() {
+        // Untouched: detection applies, and no signal keeps the current.
+        assert_eq!(
+            resolve_api_kind(
+                WireFormat::OpenAi,
+                false,
+                "https://api.anthropic.com/v1",
+                ""
+            ),
+            WireFormat::Anthropic
+        );
+        assert_eq!(
+            resolve_api_kind(
+                WireFormat::Anthropic,
+                false,
+                "http://localhost:11434/v1",
+                ""
+            ),
+            WireFormat::Anthropic
+        );
+        // Touched: the user's pick stands against both signals.
+        assert_eq!(
+            resolve_api_kind(
+                WireFormat::OpenAi,
+                true,
+                "https://api.anthropic.com/v1",
+                "sk-ant-x"
+            ),
+            WireFormat::OpenAi
+        );
+        assert_eq!(
+            resolve_api_kind(
+                WireFormat::Anthropic,
+                true,
+                "https://api.openai.com/v1",
+                "sk-x"
+            ),
+            WireFormat::Anthropic
+        );
+        // The saved provider carries the form's kind verbatim.
+        let mut form = ProviderForm::new();
+        form.name = "Anthropic".to_string();
+        form.base_url = "https://api.anthropic.com/v1".to_string();
+        form.model_id = "claude-sonnet-4-5".to_string();
+        form.api_kind = WireFormat::Anthropic;
+        form.api_kind_touched = true;
+        let provider = validate_provider_form(&form).expect("form validates");
+        assert_eq!(provider.api_kind, WireFormat::Anthropic);
     }
 
     #[test]

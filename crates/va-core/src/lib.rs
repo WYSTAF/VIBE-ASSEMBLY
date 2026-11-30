@@ -13,6 +13,7 @@ pub mod router;
 pub mod router_client;
 pub mod runtime;
 pub mod state;
+pub mod winhttp;
 
 // Re-export common types
 pub use allocator::{allocate, classify_model, load_knowledge, AllocationResult, ModelKnowledge};

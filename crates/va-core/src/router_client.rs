@@ -95,6 +95,37 @@ impl RouterAssignment {
     }
 }
 
+/// Wire protocol a direct provider endpoint speaks. Custom providers in
+/// the desktop carry one of these; it selects the request path, the auth
+/// header shape, the payload shape and the response parser together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WireFormat {
+    /// OpenAI chat-completions shape: `POST {base}/chat/completions`,
+    /// `Authorization: Bearer <key>`.
+    #[default]
+    OpenAi,
+    /// Anthropic Messages shape: `POST {base}/messages`, `x-api-key`
+    /// header plus `anthropic-version`, native messages payload, and
+    /// text extracted from the response content blocks.
+    Anthropic,
+}
+
+/// The `anthropic-version` header value sent with every Messages request.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// The two headers an Anthropic Messages request carries beyond the base
+/// set: the provider key as `x-api-key` (never as a Bearer token) and the
+/// pinned API version.
+pub fn anthropic_headers(api_key: &str) -> Vec<(String, String)> {
+    vec![
+        ("x-api-key".to_string(), api_key.to_string()),
+        (
+            "anthropic-version".to_string(),
+            ANTHROPIC_VERSION.to_string(),
+        ),
+    ]
+}
+
 /// Outbound context-aware headers attached to Vibe-Link requests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestContext {
@@ -357,7 +388,9 @@ pub fn discover_host_proxies() -> Vec<String> {
 ///
 /// Routing is intentionally dependency-free: the gateway is a local
 /// OpenAI-compatible HTTP endpoint, so a raw `TcpStream` keeps the workspace
-/// offline-buildable (no TLS stack) and avoids pulling a full HTTP client.
+/// offline-buildable and avoids pulling a full HTTP client. Direct
+/// `https://` provider endpoints are the one exception — they go through
+/// the OS WinHTTP stack (see `http_request_ex` and `winhttp`).
 #[allow(clippy::too_many_arguments)]
 fn http_request(
     method: &str,
@@ -369,6 +402,60 @@ fn http_request(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<(u16, BTreeMap<String, String>, String), String> {
+    http_request_ex(
+        method,
+        host,
+        port,
+        path,
+        auth,
+        ctx,
+        &[],
+        false,
+        body,
+        timeout,
+    )
+}
+
+/// [`http_request`] plus the two extensions direct provider endpoints
+/// need: `extra_headers` appended after the auth and context headers (the
+/// Anthropic auth pair rides here), and `tls`, which routes the exchange
+/// through the WinHTTP HTTPS transport (see `winhttp`) instead of the raw
+/// TCP one. TLS failures surface as `Err` — fail closed, never a silent
+/// downgrade to plain HTTP.
+#[allow(clippy::too_many_arguments)]
+fn http_request_ex(
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    auth: &RouterAuth,
+    ctx: &RequestContext,
+    extra_headers: &[(String, String)],
+    tls: bool,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, BTreeMap<String, String>, String), String> {
+    let mut headers: Vec<(String, String)> = auth.headers();
+    headers.extend(ctx.headers());
+    headers.extend(extra_headers.iter().cloned());
+    if tls {
+        // The TCP path adds Content-Type while framing the request head;
+        // the WinHTTP header block needs it spelled out.
+        let mut tls_headers = headers;
+        if body.is_some() {
+            tls_headers.push(("Content-Type".to_string(), "application/json".to_string()));
+        }
+        let response = crate::winhttp::request(
+            method,
+            host,
+            port,
+            path,
+            &tls_headers,
+            body.unwrap_or(""),
+            timeout.as_millis() as u64,
+        )?;
+        return Ok((response.status, response.headers, response.body));
+    }
     let addr = format!("{host}:{port}")
         .to_socket_addrs()
         .map_err(|e| format!("resolve {host}:{port}: {e}"))?
@@ -385,10 +472,7 @@ fn http_request(
         .map_err(|e| e.to_string())?;
 
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n");
-    for (k, v) in auth.headers() {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    for (k, v) in ctx.headers() {
+    for (k, v) in &headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     if let Some(payload) = body {
@@ -470,6 +554,66 @@ pub fn chat_completion(
     max_tokens: Option<u32>,
     timeout_ms: u64,
 ) -> Result<ChatCompletion, String> {
+    chat_completion_impl(
+        host,
+        port,
+        path,
+        auth,
+        ctx,
+        model,
+        messages,
+        temperature,
+        max_tokens,
+        timeout_ms,
+        false,
+    )
+}
+
+/// [`chat_completion`] over HTTPS (WinHTTP) — the direct-endpoint path
+/// for `https://` provider base URLs. TLS or certificate failures return
+/// `Err`; there is no plain-HTTP fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn chat_completion_tls(
+    host: &str,
+    port: u16,
+    path: &str,
+    auth: &RouterAuth,
+    ctx: &RequestContext,
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: f32,
+    max_tokens: Option<u32>,
+    timeout_ms: u64,
+) -> Result<ChatCompletion, String> {
+    chat_completion_impl(
+        host,
+        port,
+        path,
+        auth,
+        ctx,
+        model,
+        messages,
+        temperature,
+        max_tokens,
+        timeout_ms,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_completion_impl(
+    host: &str,
+    port: u16,
+    path: &str,
+    auth: &RouterAuth,
+    ctx: &RequestContext,
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: f32,
+    max_tokens: Option<u32>,
+    timeout_ms: u64,
+    tls: bool,
+) -> Result<ChatCompletion, String> {
     let mut payload = serde_json::json!({
         "model": model,
         "messages": messages,
@@ -484,21 +628,27 @@ pub fn chat_completion(
     }
     let body = serde_json::to_string(&payload).map_err(|e| format!("encode request: {e}"))?;
 
-    let (status, headers, response_body) = http_request(
+    let (status, headers, response_body) = http_request_ex(
         "POST",
         host,
         port,
         path,
         auth,
         ctx,
+        &[],
+        tls,
         Some(&body),
         Duration::from_millis(timeout_ms),
     )?;
 
     if status == 401 || status == 403 {
-        return Err(format!(
-            "gateway returned {status} - set VIBE_ROUTER_TOKEN, VIBE_ROUTER_API_KEY, or place .vibe_router_token in the workspace"
-        ));
+        return Err(if tls {
+            format!("provider returned {status} - check the API key saved for this provider")
+        } else {
+            format!(
+                "gateway returned {status} - set VIBE_ROUTER_TOKEN, VIBE_ROUTER_API_KEY, or place .vibe_router_token in the workspace"
+            )
+        });
     }
     if !(200..300).contains(&status) {
         return Err(format!(
@@ -508,6 +658,130 @@ pub fn chat_completion(
     }
 
     parse_chat_completion(&response_body, &headers)
+}
+
+/// Build the Anthropic Messages payload. System-role messages move into
+/// the top-level `system` field (the Messages API rejects a system entry
+/// inside `messages`); the rest keep their roles verbatim. `max_tokens`
+/// is required by the API, so an unset value defaults to 4096. There is
+/// deliberately no `reasoning_effort`: the declared ladder is an
+/// OpenAI-shape concept and Anthropic rejects unknown fields.
+pub fn anthropic_payload(
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: f32,
+    max_tokens: Option<u32>,
+) -> serde_json::Value {
+    let mut system_parts: Vec<&str> = Vec::new();
+    let mut turns: Vec<serde_json::Value> = Vec::new();
+    for message in messages {
+        if message.role == "system" {
+            if !message.content.is_empty() {
+                system_parts.push(message.content.as_str());
+            }
+        } else {
+            turns.push(serde_json::json!({
+                "role": message.role,
+                "content": message.content,
+            }));
+        }
+    }
+    let mut payload = serde_json::json!({
+        "model": model,
+        "messages": turns,
+        "max_tokens": max_tokens.unwrap_or(4096),
+        "temperature": temperature,
+    });
+    if !system_parts.is_empty() {
+        payload["system"] = serde_json::Value::String(system_parts.join("\n\n"));
+    }
+    payload
+}
+
+/// Parse an Anthropic Messages response: the assistant text is the
+/// concatenation of every `type == "text"` content block (other block
+/// kinds, e.g. tool use, carry no user-visible text here), and
+/// `stop_reason` maps onto `finish_reason`.
+pub fn parse_anthropic_completion(
+    body: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<ChatCompletion, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("parse response: {e}"))?;
+    let mut content = String::new();
+    if let Some(blocks) = value.get("content").and_then(|c| c.as_array()) {
+        for block in blocks {
+            if block.get("type").and_then(|t| t.as_str()) == Some("text") {
+                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                    content.push_str(text);
+                }
+            }
+        }
+    }
+    Ok(ChatCompletion {
+        content,
+        model: value
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(str::to_string),
+        finish_reason: value
+            .get("stop_reason")
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
+        telemetry: extract_telemetry(headers),
+        raw: value,
+    })
+}
+
+/// POST an Anthropic Messages completion to a direct provider endpoint
+/// (`{base}/messages`). Auth is the `x-api-key` + `anthropic-version`
+/// header pair — no Bearer token is sent. `tls` selects the WinHTTP
+/// HTTPS transport exactly as in [`chat_completion_tls`].
+#[allow(clippy::too_many_arguments)]
+pub fn anthropic_chat_completion(
+    host: &str,
+    port: u16,
+    path: &str,
+    tls: bool,
+    api_key: &str,
+    ctx: &RequestContext,
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: f32,
+    max_tokens: Option<u32>,
+    timeout_ms: u64,
+) -> Result<ChatCompletion, String> {
+    let payload = anthropic_payload(model, messages, temperature, max_tokens);
+    let body = serde_json::to_string(&payload).map_err(|e| format!("encode request: {e}"))?;
+    // An empty auth keeps RouterAuth from adding a Bearer or X-API-Key
+    // header of its own; the Anthropic pair rides as extra headers.
+    let auth = RouterAuth::default();
+    let (status, headers, response_body) = http_request_ex(
+        "POST",
+        host,
+        port,
+        path,
+        &auth,
+        ctx,
+        &anthropic_headers(api_key),
+        tls,
+        Some(&body),
+        Duration::from_millis(timeout_ms),
+    )?;
+
+    if status == 401 || status == 403 {
+        return Err(format!(
+            "provider returned {status} - check the API key saved for this provider"
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "anthropic completion failed with HTTP {status}: {}",
+            response_body.trim()
+        ));
+    }
+
+    parse_anthropic_completion(&response_body, &headers)
 }
 
 /// Parse an OpenAI-compatible chat completion body plus telemetry headers.
@@ -1012,6 +1286,79 @@ pub fn chat_completion_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anthropic_headers_carry_the_key_and_pinned_version() {
+        let headers = anthropic_headers("sk-ant-test");
+        assert_eq!(
+            headers,
+            vec![
+                ("x-api-key".to_string(), "sk-ant-test".to_string()),
+                ("anthropic-version".to_string(), "2023-06-01".to_string()),
+            ]
+        );
+        // The Anthropic key never rides as a Bearer token.
+        assert!(headers
+            .iter()
+            .all(|(name, _)| name != "Authorization" && name != "X-API-Key"));
+    }
+
+    #[test]
+    fn anthropic_payload_moves_system_turns_out_of_messages() {
+        let messages = vec![
+            ChatMessage::system("Be terse."),
+            ChatMessage::user("Hello"),
+            ChatMessage::system("Also be kind."),
+            ChatMessage::assistant("Hi there."),
+        ];
+        let payload = anthropic_payload("claude-sonnet-4-5", &messages, 0.7, None);
+        assert_eq!(payload["model"], "claude-sonnet-4-5");
+        // max_tokens is required by the Messages API: default fills in.
+        assert_eq!(payload["max_tokens"], 4096);
+        assert_eq!(payload["system"], "Be terse.\n\nAlso be kind.");
+        let turns = payload["messages"].as_array().unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["role"], "user");
+        assert_eq!(turns[0]["content"], "Hello");
+        assert_eq!(turns[1]["role"], "assistant");
+        // The OpenAI-shape effort field is never sent to Anthropic.
+        assert!(payload.get("reasoning_effort").is_none());
+
+        let explicit = anthropic_payload("claude-sonnet-4-5", &messages, 0.7, Some(512));
+        assert_eq!(explicit["max_tokens"], 512);
+
+        let no_system = anthropic_payload("m", &[ChatMessage::user("hi")], 0.0, None);
+        assert!(no_system.get("system").is_none());
+    }
+
+    #[test]
+    fn anthropic_response_text_comes_from_text_blocks() {
+        let body = r#"{
+            "id": "msg_123",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [
+                {"type": "text", "text": "Hello "},
+                {"type": "tool_use", "id": "t1", "name": "noop", "input": {}},
+                {"type": "text", "text": "world"}
+            ],
+            "stop_reason": "end_turn"
+        }"#;
+        let parsed = parse_anthropic_completion(body, &BTreeMap::new()).unwrap();
+        assert_eq!(parsed.content, "Hello world");
+        assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(parsed.finish_reason.as_deref(), Some("end_turn"));
+
+        let empty = parse_anthropic_completion(
+            r#"{"content": [], "stop_reason": "max_tokens"}"#,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(empty.content, "");
+        assert_eq!(empty.finish_reason.as_deref(), Some("max_tokens"));
+        assert!(parse_anthropic_completion("not json", &BTreeMap::new()).is_err());
+    }
 
     #[test]
     fn parses_object_form_roles() {
