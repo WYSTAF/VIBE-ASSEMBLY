@@ -16,6 +16,10 @@ macro_rules! icon_set {
 icon_set!(
     "arrow-up",
     "braces",
+    "brand-anthropic",
+    "brand-gemini",
+    "brand-mistral",
+    "brand-vibe-router",
     "check",
     "chevron-down",
     "chevron-left",
@@ -86,6 +90,18 @@ pub fn icon(name: &'static str, size: f32, color: Rgba) -> Svg {
     svg()
         .path(format!("{PREFIX}{name}{SUFFIX}"))
         .size(px(size))
+        .flex_shrink_0()
+        .text_color(color)
+}
+
+/// An icon at an explicit width and height, for artwork whose canvas is
+/// not square (GPUI scales SVG uniformly by width, so a wide element
+/// letterboxes the mark instead of stretching it).
+pub fn icon_wide(name: &'static str, width: f32, height: f32, color: Rgba) -> Svg {
+    svg()
+        .path(format!("{PREFIX}{name}{SUFFIX}"))
+        .w(px(width))
+        .h(px(height))
         .flex_shrink_0()
         .text_color(color)
 }

@@ -28,7 +28,7 @@ use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::state::Workspace;
 
 use crate::branding;
-use crate::design::icon::icon;
+use crate::design::icon::{icon, icon_wide};
 use crate::spell;
 use crate::state::WorkbenchState;
 use crate::theme;
@@ -1562,6 +1562,14 @@ struct ModelChoice {
     backend: Option<String>,
     /// Direct chat endpoint for local models; `None` uses the router.
     endpoint: Option<String>,
+    /// Added by the user through the model menu's Add Provider form.
+    custom: bool,
+    /// The user-declared thinking ladder of a custom model. Wins over every
+    /// inferred source in `ladder_for_choice`; `Some` with no entries means
+    /// the model takes no explicit effort at all.
+    declared_levels: Option<Vec<ThinkingLevel>>,
+    /// Preset a custom model was created from; drives its list icon.
+    preset: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1654,12 +1662,17 @@ fn effective_thinking(model_id: &str, level: ThinkingLevel) -> (ThinkingLevel, b
 /// The thinking levels the slider offers for one catalogue row, in ladder
 /// order. Auto is never a step — it lives on the orb beside the slider.
 ///
-/// This is the one place the menu asks what a model supports. Router combos
-/// route each request across unknown member models, so they get the
-/// conservative trio every reasoning model honours; single models defer to
-/// the per-model ladder in va-core. When the Router one day exposes
-/// per-model effort capability, it plugs in here.
+/// This is the one place the menu asks what a model supports, in precedence
+/// order: a custom provider's user-declared levels win outright (the owner
+/// stated what their model takes); Router combos route each request across
+/// unknown member models, so they get the conservative trio every reasoning
+/// model honours; single models defer to the per-model ladder in va-core.
+/// When the Router one day exposes per-model effort capability, it plugs
+/// in here — between the declared levels and the built-in table.
 fn ladder_for_choice(choice: &ModelChoice) -> Vec<ThinkingLevel> {
+    if let Some(declared) = &choice.declared_levels {
+        return declared.clone();
+    }
     if choice.combo {
         return vec![
             ThinkingLevel::Fast,
@@ -1802,6 +1815,9 @@ fn fallback_models() -> Vec<ModelChoice> {
         local: false,
         backend: None,
         endpoint: None,
+        custom: false,
+        declared_levels: None,
+        preset: None,
     })
     .collect()
 }
@@ -1840,6 +1856,9 @@ fn combo_choice(id: &str, label: &str, blurb: &str) -> ModelChoice {
         local: false,
         backend: None,
         endpoint: None,
+        custom: false,
+        declared_levels: None,
+        preset: None,
     }
 }
 
@@ -1873,6 +1892,9 @@ fn catalog_from_ids(ids: Vec<String>) -> Vec<ModelChoice> {
                 local: false,
                 backend: None,
                 endpoint: None,
+                custom: false,
+                declared_levels: None,
+                preset: None,
             }),
         }
     }
@@ -1926,6 +1948,9 @@ fn merge_model_catalog(
                 local: true,
                 backend: badge.clone(),
                 endpoint: Some(node.endpoint.clone()),
+                custom: false,
+                declared_levels: None,
+                preset: None,
             });
         }
     };
@@ -1936,6 +1961,599 @@ fn merge_model_catalog(
         push_local(worker, &mut models);
     }
     models
+}
+
+// ---------------------------------------------------------- custom providers
+
+/// One user-added provider from the model menu's Add Provider form.
+#[derive(Clone, PartialEq)]
+struct CustomProvider {
+    name: String,
+    base_url: String,
+    /// Held only in memory and the local preferences file (see
+    /// `store_custom_providers`); masked in the form, never logged.
+    key: String,
+    model_id: String,
+    /// The user-declared thinking ladder for this model; empty means the
+    /// model takes no explicit effort (empty slider ladder).
+    levels: Vec<ThinkingLevel>,
+    /// Preset the provider was created from, kept only while the base URL
+    /// still matches the preset's; drives the icon beside the model.
+    preset: Option<String>,
+}
+
+/// Debug prints everything except the key, which stays masked even here.
+impl std::fmt::Debug for CustomProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomProvider")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("key", &"***")
+            .field("model_id", &self.model_id)
+            .field("levels", &self.levels)
+            .field("preset", &self.preset)
+            .finish()
+    }
+}
+
+fn custom_choice(provider: &CustomProvider) -> ModelChoice {
+    ModelChoice {
+        id: provider.model_id.clone(),
+        label: format!("{} · {}", provider.name, provider.model_id),
+        blurb: provider.base_url.clone(),
+        combo: false,
+        local: false,
+        backend: None,
+        endpoint: Some(provider.base_url.clone()),
+        custom: true,
+        declared_levels: Some(provider.levels.clone()),
+        preset: provider.preset.clone(),
+    }
+}
+
+/// Append saved custom providers to a catalogue. Model ids are identity
+/// everywhere in the menu, so a custom whose id is already listed (gateway,
+/// local, or an earlier custom) is skipped rather than duplicated.
+fn merge_custom_providers(models: &mut Vec<ModelChoice>, providers: &[CustomProvider]) {
+    for provider in providers {
+        if models.iter().any(|choice| choice.id == provider.model_id) {
+            continue;
+        }
+        models.push(custom_choice(provider));
+    }
+}
+
+/// How a preset's tile shows its mark: a real brand glyph from the icon
+/// set, or a temporary monogram tile standing in until an owner-drawn SVG
+/// lands (the monogram presets are listed in the changelog).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PresetIcon {
+    Brand(&'static str),
+    /// A brand glyph letterboxed on a coloured tile: (asset, tile colour,
+    /// glyph colour, canvas aspect width/height). For artwork that ships
+    /// without its own ground — the tile supplies it.
+    TiledBrand(&'static str, u32, u32, f32),
+    /// (letters, tile colour, letter colour)
+    Monogram(&'static str, u32, u32),
+}
+
+struct ProviderPreset {
+    id: &'static str,
+    name: &'static str,
+    base_url: &'static str,
+    /// Local servers that never ask for a key; the form says so.
+    keyless: bool,
+    icon: PresetIcon,
+}
+
+const PROVIDER_PRESETS: &[ProviderPreset] = &[
+    ProviderPreset {
+        id: "openai",
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        keyless: false,
+        icon: PresetIcon::Monogram("O", 0x111111, 0xFFFFFF),
+    },
+    ProviderPreset {
+        id: "anthropic",
+        name: "Anthropic",
+        base_url: "https://api.anthropic.com/v1",
+        keyless: false,
+        icon: PresetIcon::Brand("brand-anthropic"),
+    },
+    ProviderPreset {
+        id: "deepseek",
+        name: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        keyless: false,
+        icon: PresetIcon::Monogram("D", 0x4D6BFE, 0xFFFFFF),
+    },
+    ProviderPreset {
+        id: "openrouter",
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        keyless: false,
+        icon: PresetIcon::Monogram("O", 0x7C5CFC, 0xFFFFFF),
+    },
+    ProviderPreset {
+        id: "gemini",
+        name: "Google Gemini",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai/",
+        keyless: false,
+        icon: PresetIcon::Brand("brand-gemini"),
+    },
+    ProviderPreset {
+        id: "xai",
+        name: "xAI Grok",
+        base_url: "https://api.x.ai/v1",
+        keyless: false,
+        icon: PresetIcon::Monogram("X", 0x111111, 0xFFFFFF),
+    },
+    ProviderPreset {
+        id: "mistral",
+        name: "Mistral",
+        base_url: "https://api.mistral.ai/v1",
+        keyless: false,
+        icon: PresetIcon::Brand("brand-mistral"),
+    },
+    ProviderPreset {
+        id: "groq",
+        name: "Groq",
+        base_url: "https://api.groq.com/openai/v1",
+        keyless: false,
+        icon: PresetIcon::Monogram("G", 0xF55036, 0xFFFFFF),
+    },
+    ProviderPreset {
+        id: "ollama",
+        name: "Ollama",
+        base_url: "http://localhost:11434/v1",
+        keyless: true,
+        icon: PresetIcon::Monogram("O", 0x374151, 0xFFFFFF),
+    },
+    ProviderPreset {
+        id: "lmstudio",
+        name: "LM Studio",
+        base_url: "http://localhost:1234/v1",
+        keyless: true,
+        icon: PresetIcon::Monogram("L", 0x2E6BE6, 0xFFFFFF),
+    },
+];
+
+const ROUTER_PRESETS: &[ProviderPreset] = &[
+    // The owner's official logo: a near-black VR + sparkle mark with no
+    // baked background (see `brand-vibe-router.svg`), so the tile supplies
+    // the brand-yellow ground and the wide mark letterboxes into it.
+    ProviderPreset {
+        id: "vibe-router",
+        name: "Vibe Router",
+        base_url: "http://127.0.0.1:20128/v1",
+        keyless: false,
+        icon: PresetIcon::TiledBrand("brand-vibe-router", 0xFDCC02, 0x101010, 2.0),
+    },
+    ProviderPreset {
+        id: "9router",
+        name: "9Router",
+        base_url: "http://localhost:20128/v1",
+        keyless: false,
+        icon: PresetIcon::Monogram("9", 0x0EA5A4, 0xFFFFFF),
+    },
+    ProviderPreset {
+        id: "omniroute",
+        name: "OmniRoute",
+        base_url: "http://localhost:20128/v1",
+        keyless: false,
+        icon: PresetIcon::Monogram("O", 0x8B5CF6, 0xFFFFFF),
+    },
+];
+
+fn preset_by_id(id: &str) -> Option<&'static ProviderPreset> {
+    PROVIDER_PRESETS
+        .iter()
+        .chain(ROUTER_PRESETS)
+        .find(|preset| preset.id == id)
+}
+
+/// The Add Provider form's text fields, in tab order.
+const PROVIDER_FIELD_NAME: usize = 0;
+const PROVIDER_FIELD_URL: usize = 1;
+const PROVIDER_FIELD_KEY: usize = 2;
+const PROVIDER_FIELD_MODEL: usize = 3;
+const PROVIDER_FIELDS: usize = 4;
+
+/// Efforts the form's toggle chips offer, in ladder order.
+const PROVIDER_LEVEL_EFFORTS: [ReasoningEffort; 5] = [
+    ReasoningEffort::Minimal,
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::XHigh,
+];
+
+#[derive(Clone, Default)]
+struct ProviderForm {
+    open: bool,
+    preset: Option<String>,
+    name: String,
+    base_url: String,
+    key: String,
+    model_id: String,
+    selections: [InputSelection; PROVIDER_FIELDS],
+    /// Toggle state parallel to `PROVIDER_LEVEL_EFFORTS`.
+    levels: [bool; 5],
+    error: Option<String>,
+}
+
+impl ProviderForm {
+    fn new() -> Self {
+        Self {
+            // The conservative trio every reasoning model honours.
+            levels: [false, true, true, true, false],
+            ..Self::default()
+        }
+    }
+
+    fn field(&self, index: usize) -> &str {
+        match index {
+            PROVIDER_FIELD_NAME => &self.name,
+            PROVIDER_FIELD_URL => &self.base_url,
+            PROVIDER_FIELD_KEY => &self.key,
+            _ => &self.model_id,
+        }
+    }
+
+    /// A field's text and selection together, for the shared input editor:
+    /// two disjoint field borrows the borrow checker accepts as one call.
+    fn field_parts(&mut self, index: usize) -> (&mut String, &mut InputSelection) {
+        let selection = &mut self.selections[index];
+        let text = match index {
+            PROVIDER_FIELD_NAME => &mut self.name,
+            PROVIDER_FIELD_URL => &mut self.base_url,
+            PROVIDER_FIELD_KEY => &mut self.key,
+            _ => &mut self.model_id,
+        };
+        (text, selection)
+    }
+
+    fn declared_levels(&self) -> Vec<ThinkingLevel> {
+        PROVIDER_LEVEL_EFFORTS
+            .iter()
+            .zip(self.levels)
+            .filter(|(_, on)| *on)
+            .map(|(effort, _)| ThinkingLevel::from_effort(*effort))
+            .collect()
+    }
+
+    /// The preset this form still represents: the chosen preset counts only
+    /// while its base URL is untouched, so editing the URL away reverts the
+    /// form to fully manual (and a later save stores no preset).
+    fn effective_preset(&self) -> Option<&'static ProviderPreset> {
+        let preset = preset_by_id(self.preset.as_deref()?)?;
+        (preset.base_url == self.base_url).then_some(preset)
+    }
+}
+
+/// Fail-closed form validation: a name, an http(s) base URL with a host,
+/// and a model id are all required; the API key stays optional.
+fn validate_provider_form(form: &ProviderForm) -> Result<CustomProvider, String> {
+    let name = form.name.trim().to_string();
+    if name.is_empty() {
+        return Err("Provider name is required.".to_string());
+    }
+    let base_url = form.base_url.trim().to_string();
+    let host = base_url.split("://").nth(1).unwrap_or("");
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) || host.is_empty() {
+        return Err("Base URL must start with http:// or https://.".to_string());
+    }
+    let model_id = form.model_id.trim().to_string();
+    if model_id.is_empty() {
+        return Err("Model ID is required.".to_string());
+    }
+    Ok(CustomProvider {
+        name,
+        base_url,
+        key: form.field(PROVIDER_FIELD_KEY).trim().to_string(),
+        model_id,
+        levels: form.declared_levels(),
+        preset: form.effective_preset().map(|preset| preset.id.to_string()),
+    })
+}
+
+fn provider_form_valid(form: &ProviderForm) -> bool {
+    validate_provider_form(form).is_ok()
+}
+
+/// Render-ready masked view of the API key field: one bullet per real
+/// character, with the selection re-based onto bullet byte offsets so the
+/// shared input renderer places its caret and highlight correctly. The real
+/// value never reaches the renderer.
+fn masked_field(value: &str, selection: &InputSelection) -> (String, InputSelection) {
+    let bullets = "•".repeat(value.chars().count());
+    let rebase = |byte: usize| value[..byte.min(value.len())].chars().count() * "•".len();
+    let mut display = selection.clone();
+    display.anchor = rebase(selection.anchor);
+    display.head = rebase(selection.head);
+    (bullets, display)
+}
+
+// ------------------------------------------- custom provider persistence
+//
+// Custom providers persist as ONE JSON blob under a single preferences key.
+// The crate has no JSON dependency, so the codec below is hand-rolled for
+// exactly this shape — and the preferences file is hand-editable, so the
+// parser fails closed: anything malformed drops the whole blob instead of
+// half-trusting it.
+//
+// NOTE: the API key lives in the local preferences file alongside the other
+// settings. That is the local-first trade-off of this app; the key is
+// masked in the form, never logged, and only ever sent as the provider's
+// own Authorization header.
+
+const CUSTOM_PROVIDERS_KEY: &str = "providers.custom";
+
+fn stored_custom_providers() -> Vec<CustomProvider> {
+    let Some(path) = preferences_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == CUSTOM_PROVIDERS_KEY).then(|| parse_custom_providers(value))
+        })
+        .unwrap_or_default()
+}
+
+fn store_custom_providers(providers: &[CustomProvider]) {
+    write_preference(CUSTOM_PROVIDERS_KEY, &providers_to_json(providers));
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn providers_to_json(providers: &[CustomProvider]) -> String {
+    let mut out = String::from("[");
+    for (index, provider) in providers.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let levels = provider
+            .levels
+            .iter()
+            .map(|level| format!("\"{}\"", level.effort().as_str()))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&format!(
+            "{{\"name\":\"{}\",\"base_url\":\"{}\",\"api_key\":\"{}\",\"model_id\":\"{}\",\"levels\":[{levels}]",
+            json_escape(&provider.name),
+            json_escape(&provider.base_url),
+            json_escape(&provider.key),
+            json_escape(&provider.model_id),
+        ));
+        if let Some(preset) = &provider.preset {
+            out.push_str(&format!(",\"preset\":\"{}\"", json_escape(preset)));
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+/// Minimal JSON cursor for exactly the shape `providers_to_json` writes:
+/// an array of flat objects with string values and one string array.
+struct JsonCursor<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, pos: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(byte) = self.text.as_bytes().get(self.pos) {
+            if byte.is_ascii_whitespace() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip_ws();
+        if self.text.as_bytes().get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.text.as_bytes().get(self.pos).copied()
+    }
+
+    fn literal(&mut self, word: &str) -> Option<()> {
+        self.skip_ws();
+        if self.text[self.pos..].starts_with(word) {
+            self.pos += word.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.text[self.pos..].chars().next()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        if !self.eat(b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        loop {
+            match self.next_char()? {
+                '"' => return Some(out),
+                '\\' => match self.next_char()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'u' => {
+                        let hex = self.text.get(self.pos..self.pos + 4)?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        self.pos += 4;
+                        out.push(char::from_u32(code)?);
+                    }
+                    _ => return None,
+                },
+                ch => out.push(ch),
+            }
+        }
+    }
+}
+
+fn parse_custom_providers(raw: &str) -> Vec<CustomProvider> {
+    let mut cursor = JsonCursor::new(raw.trim());
+    let mut providers = Vec::new();
+    if !cursor.eat(b'[') {
+        return Vec::new();
+    }
+    if cursor.eat(b']') {
+        return providers;
+    }
+    loop {
+        let Some(provider) = parse_custom_provider(&mut cursor) else {
+            return Vec::new();
+        };
+        providers.push(provider);
+        if cursor.eat(b',') {
+            continue;
+        }
+        if cursor.eat(b']') {
+            return providers;
+        }
+        return Vec::new();
+    }
+}
+
+fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
+    if !cursor.eat(b'{') {
+        return None;
+    }
+    let mut name = None;
+    let mut base_url = None;
+    let mut saved_key = None;
+    let mut model_id = None;
+    let mut levels: Vec<ThinkingLevel> = Vec::new();
+    let mut preset = None;
+    if !cursor.eat(b'}') {
+        loop {
+            let key = cursor.string()?;
+            if !cursor.eat(b':') {
+                return None;
+            }
+            match key.as_str() {
+                "name" => name = Some(cursor.string()?),
+                "base_url" => base_url = Some(cursor.string()?),
+                "api_key" => saved_key = Some(cursor.string()?),
+                "model_id" => model_id = Some(cursor.string()?),
+                "preset" => {
+                    if cursor.peek() == Some(b'n') {
+                        cursor.literal("null")?;
+                    } else {
+                        preset = Some(cursor.string()?);
+                    }
+                }
+                "levels" => {
+                    if !cursor.eat(b'[') {
+                        return None;
+                    }
+                    if !cursor.eat(b']') {
+                        loop {
+                            let raw = cursor.string()?;
+                            // Unknown effort strings are dropped, never
+                            // guessed; Auto is not a ladder rung.
+                            if let Ok(effort) = raw.parse::<ReasoningEffort>() {
+                                let level = ThinkingLevel::from_effort(effort);
+                                if effort != ReasoningEffort::Auto && !levels.contains(&level) {
+                                    levels.push(level);
+                                }
+                            }
+                            if cursor.eat(b',') {
+                                continue;
+                            }
+                            if cursor.eat(b']') {
+                                break;
+                            }
+                            return None;
+                        }
+                    }
+                }
+                // Unknown fields are skipped only when they hold a string;
+                // any other shape fails closed.
+                _ => {
+                    cursor.string()?;
+                }
+            }
+            if cursor.eat(b',') {
+                continue;
+            }
+            if cursor.eat(b'}') {
+                break;
+            }
+            return None;
+        }
+    }
+    // Levels are kept in ladder order regardless of file order.
+    levels.sort_by_key(|level| {
+        ThinkingLevel::ALL
+            .iter()
+            .position(|rung| rung == level)
+            .unwrap_or(usize::MAX)
+    });
+    Some(CustomProvider {
+        name: name.filter(|value| !value.trim().is_empty())?,
+        base_url: base_url.filter(|value| !value.trim().is_empty())?,
+        key: saved_key.unwrap_or_default(),
+        model_id: model_id.filter(|value| !value.trim().is_empty())?,
+        levels,
+        // A preset id that no longer exists keeps the provider but loses
+        // the (meaningless) icon link.
+        preset: preset.filter(|id| preset_by_id(id).is_some()),
+    })
+}
+
+/// Which text field platform input belongs to (see `input_target`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputTarget {
+    Composer,
+    Search,
+    Provider(usize),
 }
 
 pub struct GlassPreview {
@@ -1972,6 +2590,11 @@ pub struct GlassPreview {
     thinking_epoch: usize,
     thinking_from: Option<usize>,
     model_menu: bool,
+    custom_providers: Vec<CustomProvider>,
+    provider_form: ProviderForm,
+    provider_editing: bool,
+    provider_active: usize,
+    provider_focus: [FocusHandle; PROVIDER_FIELDS],
     session_map: bool,
     repo: RepoSnapshot,
     live: Option<WorkbenchState>,
@@ -2034,7 +2657,9 @@ impl GlassPreview {
         let live = load_live(mode);
         let chats = initial_chats(&live);
         let next_chat = chats.len() as u64;
-        let models = fallback_models();
+        let custom_providers = stored_custom_providers();
+        let mut models = fallback_models();
+        merge_custom_providers(&mut models, &custom_providers);
         // Each model remembers its own thinking level across launches.
         let thinking = models
             .first()
@@ -2074,6 +2699,16 @@ impl GlassPreview {
             thinking_epoch: 0,
             thinking_from: None,
             model_menu: false,
+            custom_providers,
+            provider_form: ProviderForm::new(),
+            provider_editing: false,
+            provider_active: 0,
+            provider_focus: [
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
+            ],
             session_map: false,
             repo: RepoSnapshot::default(),
             live,
@@ -2136,12 +2771,13 @@ impl GlassPreview {
         cx: &mut Context<Self>,
     ) {
         let (router, local, workers) = fetched;
-        let models = merge_model_catalog(router, local, workers);
+        let mut models = merge_model_catalog(router, local, workers);
         if models.is_empty() {
             self.model_catalog = ModelCatalog::Builtin;
             cx.notify();
             return;
         }
+        merge_custom_providers(&mut models, &self.custom_providers);
         self.thinking_from = self.thinking_shown_index();
         self.thinking_epoch = self.thinking_epoch.wrapping_add(1);
         let active_id = self.models.get(self.model).map(|choice| choice.id.clone());
@@ -2231,32 +2867,61 @@ impl GlassPreview {
         self.search_index = 0;
     }
 
-    fn input_ref(&self) -> (&str, &InputSelection) {
+    /// Which text field platform input currently belongs to. The provider
+    /// form only captures input while the model menu is open and one of its
+    /// fields was clicked; every other state falls back to the composer, so
+    /// a stale editing flag can never swallow composer keystrokes.
+    fn input_target(&self) -> InputTarget {
         if self.search_open {
-            (&self.search_query, &self.search_selection)
+            InputTarget::Search
+        } else if self.model_menu && self.provider_form.open && self.provider_editing {
+            InputTarget::Provider(self.provider_active)
         } else {
-            (&self.draft, &self.draft_selection)
+            InputTarget::Composer
+        }
+    }
+
+    fn input_ref(&self) -> (&str, &InputSelection) {
+        match self.input_target() {
+            InputTarget::Search => (&self.search_query, &self.search_selection),
+            InputTarget::Provider(field) => (
+                self.provider_form.field(field),
+                &self.provider_form.selections[field],
+            ),
+            InputTarget::Composer => (&self.draft, &self.draft_selection),
         }
     }
 
     fn edit_input(&mut self, edit: impl FnOnce(&mut String, &mut InputSelection)) {
-        if self.search_open {
-            let previous = self.search_query.clone();
-            edit(&mut self.search_query, &mut self.search_selection);
-            // IME bookkeeping also routes through here on Enter; only a real
-            // query change should throw away the highlighted row.
-            if previous != self.search_query {
-                self.search_index = 0;
+        match self.input_target() {
+            InputTarget::Search => {
+                let previous = self.search_query.clone();
+                edit(&mut self.search_query, &mut self.search_selection);
+                // IME bookkeeping also routes through here on Enter; only a real
+                // query change should throw away the highlighted row.
+                if previous != self.search_query {
+                    self.search_index = 0;
+                }
             }
-        } else {
-            let before = self.draft.len();
-            edit(&mut self.draft, &mut self.draft_selection);
-            self.typo_notice = None;
-            self.thread_settled = false;
-            // The composer caps its height; typing past the last visible line
-            // must keep the caret in view.
-            if self.draft.len() > before && self.draft_selection.head == self.draft.len() {
-                self.composer_scroll.scroll_to_bottom();
+            InputTarget::Provider(field) => {
+                let previous = self.provider_form.field(field).to_string();
+                let (text, selection) = self.provider_form.field_parts(field);
+                edit(text, selection);
+                // Typing supersedes the last validation error.
+                if self.provider_form.field(field) != previous {
+                    self.provider_form.error = None;
+                }
+            }
+            InputTarget::Composer => {
+                let before = self.draft.len();
+                edit(&mut self.draft, &mut self.draft_selection);
+                self.typo_notice = None;
+                self.thread_settled = false;
+                // The composer caps its height; typing past the last visible line
+                // must keep the caret in view.
+                if self.draft.len() > before && self.draft_selection.head == self.draft.len() {
+                    self.composer_scroll.scroll_to_bottom();
+                }
             }
         }
     }
@@ -2270,7 +2935,8 @@ impl GlassPreview {
                 }),
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        let text = normalize_input(&text, self.search_open);
+                        let text =
+                            normalize_input(&text, self.input_target() != InputTarget::Composer);
                         self.edit_input(|value, selection| {
                             selection.replace(value, None, &text);
                         });
@@ -2449,6 +3115,21 @@ impl GlassPreview {
                 } else {
                     None
                 };
+                // Custom providers bypass the router: their base URL and
+                // per-model key go straight to the workbench.
+                if choice.custom {
+                    live.direct_endpoint = choice.endpoint.clone();
+                    let found = self
+                        .custom_providers
+                        .iter()
+                        .find(|provider| provider.model_id == choice.id)
+                        .map(|provider| provider.key.clone())
+                        .filter(|value| !value.is_empty());
+                    live.direct_api_key = found;
+                } else {
+                    live.direct_endpoint = None;
+                    live.direct_api_key = None;
+                }
             }
             live.reasoning_effort = self.thinking.effort();
             live.prompt_input = text.clone();
@@ -2710,6 +3391,8 @@ impl GlassPreview {
             // runs for changes made while the menu is open.
             self.thinking_epoch = 0;
             self.thinking_from = None;
+            // Input belongs to the composer until a form field is clicked.
+            self.provider_editing = false;
         }
         cx.notify();
     }
@@ -2742,6 +3425,153 @@ impl GlassPreview {
         self.thinking = level;
         if let Some(choice) = self.models.get(self.model) {
             store_thinking(&choice.id, level);
+        }
+        cx.notify();
+    }
+
+    fn toggle_provider_form(&mut self, cx: &mut Context<Self>) {
+        self.provider_form.open = !self.provider_form.open;
+        self.provider_editing = false;
+        if !self.provider_form.open {
+            self.provider_form.error = None;
+        }
+        cx.notify();
+    }
+
+    fn focus_provider_field(&mut self, field: usize, window: &mut Window) {
+        self.provider_active = field.min(PROVIDER_FIELDS - 1);
+        self.provider_editing = true;
+        let handle = self.provider_focus[self.provider_active].clone();
+        window.focus(&handle);
+    }
+
+    fn on_provider_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.is_held {
+            return;
+        }
+        if self.text_shortcut(&event.keystroke, cx) {
+            cx.notify();
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "tab" => {
+                let step = if event.keystroke.modifiers.shift {
+                    PROVIDER_FIELDS - 1
+                } else {
+                    1
+                };
+                let next = (self.provider_active + step) % PROVIDER_FIELDS;
+                self.focus_provider_field(next, window);
+            }
+            "enter" => self.save_provider(cx),
+            "escape" => {
+                self.provider_form.open = false;
+                self.provider_editing = false;
+                window.focus(&self.composer_focus);
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn apply_preset(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(preset) = preset_by_id(id) else {
+            return;
+        };
+        let form = &mut self.provider_form;
+        form.preset = Some(preset.id.to_string());
+        form.name = preset.name.to_string();
+        form.base_url = preset.base_url.to_string();
+        form.error = None;
+        // Prefilled fields park their carets at the end of the text.
+        for field in [PROVIDER_FIELD_NAME, PROVIDER_FIELD_URL] {
+            let len = form.field(field).len();
+            form.selections[field].anchor = len;
+            form.selections[field].head = len;
+        }
+        cx.notify();
+    }
+
+    fn clear_preset(&mut self, cx: &mut Context<Self>) {
+        self.provider_form.preset = None;
+        cx.notify();
+    }
+
+    fn toggle_provider_level(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(on) = self.provider_form.levels.get_mut(index) {
+            *on = !*on;
+        }
+        cx.notify();
+    }
+
+    fn save_provider(&mut self, cx: &mut Context<Self>) {
+        let provider = match validate_provider_form(&self.provider_form) {
+            Ok(provider) => provider,
+            Err(error) => {
+                self.provider_form.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let selected_id = self.models.get(self.model).map(|choice| choice.id.clone());
+        let model_id = provider.model_id.clone();
+        // Re-adding an existing model id replaces the old custom row.
+        self.custom_providers
+            .retain(|existing| existing.model_id != model_id);
+        self.custom_providers.push(provider);
+        store_custom_providers(&self.custom_providers);
+        self.models
+            .retain(|choice| !(choice.custom && choice.id == model_id));
+        merge_custom_providers(&mut self.models, &self.custom_providers);
+        if let Some(id) = selected_id {
+            self.model = self
+                .models
+                .iter()
+                .position(|choice| choice.id == id)
+                .unwrap_or(0);
+        }
+        self.provider_form = ProviderForm::new();
+        self.provider_editing = false;
+        cx.notify();
+    }
+
+    fn remove_custom_provider(&mut self, model_id: &str, cx: &mut Context<Self>) {
+        if !self
+            .custom_providers
+            .iter()
+            .any(|provider| provider.model_id == model_id)
+        {
+            return;
+        }
+        let selected_id = self.models.get(self.model).map(|choice| choice.id.clone());
+        let removed_selected = selected_id.as_deref() == Some(model_id);
+        if removed_selected {
+            self.thinking_from = self.thinking_shown_index();
+            self.thinking_epoch = self.thinking_epoch.wrapping_add(1);
+        }
+        self.custom_providers
+            .retain(|provider| provider.model_id != model_id);
+        store_custom_providers(&self.custom_providers);
+        self.models
+            .retain(|choice| !(choice.custom && choice.id == model_id));
+        self.model = selected_id
+            .as_deref()
+            .filter(|id| *id != model_id)
+            .and_then(|id| self.models.iter().position(|choice| choice.id == id))
+            .unwrap_or(0);
+        if removed_selected {
+            // A removed selection falls back to the first model and the
+            // thinking level stored for it.
+            self.thinking = self
+                .models
+                .get(self.model)
+                .and_then(|choice| stored_thinking(&choice.id))
+                .unwrap_or(ThinkingLevel::Auto);
         }
         cx.notify();
     }
@@ -2934,7 +3764,7 @@ impl EntityInputHandler for GlassPreview {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = normalize_input(text, self.search_open);
+        let text = normalize_input(text, self.input_target() != InputTarget::Composer);
         self.edit_input(|value, selection| {
             selection.replace(value, range, &text);
         });
@@ -2949,7 +3779,7 @@ impl EntityInputHandler for GlassPreview {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = normalize_input(text, self.search_open);
+        let text = normalize_input(text, self.input_target() != InputTarget::Composer);
         self.edit_input(|value, selection| {
             let start = range
                 .as_ref()
@@ -3019,6 +3849,10 @@ impl Render for GlassPreview {
         let thinking_epoch = self.thinking_epoch;
         let thinking_from = self.thinking_from;
         let model_menu = self.model_menu;
+        let provider_form = self.provider_form.clone();
+        let provider_editing = self.provider_editing;
+        let provider_active = self.provider_active;
+        let provider_focus = self.provider_focus.clone();
         let session_map = self.session_map;
         let web_search = self.web_search;
         let attachments = self.attachments.clone();
@@ -3157,6 +3991,10 @@ impl Render for GlassPreview {
                                             thinking_epoch,
                                             thinking_from,
                                             model_menu,
+                                            provider_form: provider_form.clone(),
+                                            provider_editing,
+                                            provider_active,
+                                            provider_focus: provider_focus.clone(),
                                             session_map,
                                             map_scale: ((f32::from(thread_w) - 64.0) / MAP_W)
                                                 .clamp(0.82, 1.0),
@@ -4030,6 +4868,10 @@ struct ConversationState {
     thinking_epoch: usize,
     thinking_from: Option<usize>,
     model_menu: bool,
+    provider_form: ProviderForm,
+    provider_editing: bool,
+    provider_active: usize,
+    provider_focus: [FocusHandle; PROVIDER_FIELDS],
     session_map: bool,
     map_scale: f32,
     web_search: bool,
@@ -4063,6 +4905,10 @@ fn conversation(
         thinking_epoch,
         thinking_from,
         model_menu,
+        provider_form,
+        provider_editing,
+        provider_active,
+        provider_focus,
         session_map,
         map_scale,
         web_search,
@@ -4092,6 +4938,10 @@ fn conversation(
             thinking_epoch,
             thinking_from,
             model_menu,
+            &provider_form,
+            provider_editing,
+            provider_active,
+            &provider_focus,
             session_map,
             cx,
         ))
@@ -4447,6 +5297,415 @@ fn thinking_section(
         )
 }
 
+/// A preset's mark at tile size: a brand glyph, a brand glyph letterboxed
+/// on its own ground, or a temporary monogram tile.
+fn preset_tile(mark: PresetIcon, size: f32) -> Div {
+    match mark {
+        PresetIcon::Brand(name) => div()
+            .size(px(size))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(name, size - 2.0, ink_soft())),
+        PresetIcon::TiledBrand(name, tile, glyph, aspect) => {
+            let width = size + 6.0;
+            div()
+                .w(px(width))
+                .h(px(size))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .bg(rgb(tile))
+                .child(icon_wide(
+                    name,
+                    width - 6.0,
+                    (width - 6.0) / aspect,
+                    rgb(glyph),
+                ))
+        }
+        PresetIcon::Monogram(letters, tile, ink) => div()
+            .size(px(size))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
+            .bg(rgb(tile))
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(ink))
+                    .child(letters),
+            ),
+    }
+}
+
+fn preset_chip(
+    chip_id: usize,
+    preset: &ProviderPreset,
+    selected: bool,
+    cx: &mut Context<GlassPreview>,
+) -> Stateful<Div> {
+    let id = preset.id;
+    div()
+        .id(("glass-provider-preset", chip_id))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(24.0))
+        .px(px(7.0))
+        .rounded_full()
+        .border_1()
+        .border_color(if selected {
+            brand_line()
+        } else {
+            panel_border_soft()
+        })
+        .bg(if selected { brand_tint() } else { tint(0x0A) })
+        .cursor_pointer()
+        .hover(|style| style.bg(hover_wash()))
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.apply_preset(id, cx);
+        }))
+        .child(preset_tile(preset.icon, 14.0))
+        .child(
+            div()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if selected { brand_text() } else { ink_soft() })
+                .child(preset.name),
+        )
+}
+
+fn preset_group(
+    label: &'static str,
+    first_chip_id: usize,
+    presets: &[ProviderPreset],
+    effective: Option<&'static ProviderPreset>,
+    cx: &mut Context<GlassPreview>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .px(px(2.0))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink_muted())
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0))
+                .children(presets.iter().enumerate().map(|(index, preset)| {
+                    preset_chip(
+                        first_chip_id + index,
+                        preset,
+                        effective.is_some_and(|chosen| chosen.id == preset.id),
+                        cx,
+                    )
+                })),
+        )
+}
+
+/// One labelled single-line field of the Add Provider form, wired into the
+/// shared platform-input machinery exactly like the composer and search
+/// inputs. The API key field renders through `masked_field`, so the real
+/// value never reaches the renderer.
+fn provider_field(
+    index: usize,
+    label: &'static str,
+    form: &ProviderForm,
+    editing: bool,
+    active: usize,
+    focus: FocusHandle,
+    entity: Entity<GlassPreview>,
+    cx: &mut Context<GlassPreview>,
+) -> Div {
+    let focused = editing && active == index;
+    let (value, selection) = if index == PROVIDER_FIELD_KEY {
+        masked_field(&form.key, &form.selections[index])
+    } else {
+        (
+            form.field(index).to_string(),
+            form.selections[index].clone(),
+        )
+    };
+    let placeholder = match index {
+        PROVIDER_FIELD_NAME => "Provider name",
+        PROVIDER_FIELD_URL => "https://api.example.com/v1",
+        PROVIDER_FIELD_KEY => {
+            if form.effective_preset().is_some_and(|preset| preset.keyless) {
+                "Not needed — keyless"
+            } else {
+                "API key (optional)"
+            }
+        }
+        _ => "Model ID",
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            div()
+                .px(px(2.0))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink_muted())
+                .child(label),
+        )
+        .child(
+            div()
+                .id(("glass-provider-field", index))
+                .relative()
+                .h(px(30.0))
+                .px(px(9.0))
+                .flex()
+                .items_center()
+                .rounded(px(9.0))
+                .bg(tint(0x0A))
+                .border_1()
+                .border_color(if focused {
+                    brand_line()
+                } else {
+                    panel_border_soft()
+                })
+                .track_focus(&focus)
+                .on_key_down(cx.listener(GlassPreview::on_provider_key))
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.focus_provider_field(index, window);
+                    cx.notify();
+                }))
+                .child(input_text(
+                    &value,
+                    &selection,
+                    focused,
+                    placeholder,
+                    11.5,
+                    true,
+                    &[],
+                ))
+                .child(input_bridge(entity, focus)),
+        )
+}
+
+/// Chip labels for the form's level toggles: the wire names a provider
+/// documents (Low/Medium/High/XHigh), not the app's own ladder names
+/// (Fast/Balanced/Deep/Max) that `ReasoningEffort::label` returns.
+fn provider_level_label(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Auto => "Auto",
+        ReasoningEffort::Minimal => "Minimal",
+        ReasoningEffort::Low => "Low",
+        ReasoningEffort::Medium => "Medium",
+        ReasoningEffort::High => "High",
+        ReasoningEffort::XHigh => "XHigh",
+    }
+}
+
+fn provider_level_chips(form: &ProviderForm, cx: &mut Context<GlassPreview>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            div()
+                .px(px(2.0))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink_muted())
+                .child("THINKING LEVELS"),
+        )
+        .child(
+            div().flex().flex_wrap().gap(px(4.0)).children(
+                PROVIDER_LEVEL_EFFORTS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, effort)| {
+                        let on = form.levels[index];
+                        div()
+                            .id(("glass-provider-level", index))
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if on {
+                                brand_line()
+                            } else {
+                                panel_border_soft()
+                            })
+                            .bg(if on { brand_tint() } else { tint(0x0A) })
+                            .cursor_pointer()
+                            .hover(|style| style.bg(hover_wash()))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.toggle_provider_level(index, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if on { brand_text() } else { ink_muted() })
+                                    .child(provider_level_label(*effort)),
+                            )
+                    }),
+            ),
+        )
+}
+
+/// The Add Provider form, shown in the model list's place while open so
+/// the panel never grows past its scroll region: preset tiles, the four
+/// fields, the declared thinking levels, and the Add button.
+fn provider_form_view(
+    form: &ProviderForm,
+    editing: bool,
+    active: usize,
+    focus: &[FocusHandle; PROVIDER_FIELDS],
+    entity: Entity<GlassPreview>,
+    cx: &mut Context<GlassPreview>,
+) -> Stateful<Div> {
+    let effective = form.effective_preset();
+    let valid = provider_form_valid(form);
+    div()
+        .id("glass-provider-form")
+        .max_h(px(340.0))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .px(px(4.0))
+        .py(px(4.0))
+        .child(preset_group(
+            "PROVIDERS",
+            0,
+            PROVIDER_PRESETS,
+            effective,
+            cx,
+        ))
+        .child(preset_group(
+            "ROUTERS",
+            PROVIDER_PRESETS.len(),
+            ROUTER_PRESETS,
+            effective,
+            cx,
+        ))
+        .child(
+            div().flex().child(
+                div()
+                    .id("glass-provider-preset-custom")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if effective.is_none() {
+                        brand_line()
+                    } else {
+                        panel_border_soft()
+                    })
+                    .bg(if effective.is_none() {
+                        brand_tint()
+                    } else {
+                        tint(0x0A)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hover_wash()))
+                    .on_click(cx.listener(|this, _event, _window, cx| this.clear_preset(cx)))
+                    .child(icon("plus", 10.0, ink_soft()))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ink_soft())
+                            .child("Custom"),
+                    ),
+            ),
+        )
+        .child(provider_field(
+            PROVIDER_FIELD_NAME,
+            "PROVIDER NAME",
+            form,
+            editing,
+            active,
+            focus[PROVIDER_FIELD_NAME].clone(),
+            entity.clone(),
+            cx,
+        ))
+        .child(provider_field(
+            PROVIDER_FIELD_URL,
+            "BASE URL",
+            form,
+            editing,
+            active,
+            focus[PROVIDER_FIELD_URL].clone(),
+            entity.clone(),
+            cx,
+        ))
+        .child(provider_field(
+            PROVIDER_FIELD_KEY,
+            "API KEY",
+            form,
+            editing,
+            active,
+            focus[PROVIDER_FIELD_KEY].clone(),
+            entity.clone(),
+            cx,
+        ))
+        .child(provider_field(
+            PROVIDER_FIELD_MODEL,
+            "MODEL ID",
+            form,
+            editing,
+            active,
+            focus[PROVIDER_FIELD_MODEL].clone(),
+            entity,
+            cx,
+        ))
+        .child(provider_level_chips(form, cx))
+        .when_some(form.error.clone(), |this, error| {
+            this.child(
+                div()
+                    .px(px(2.0))
+                    .text_size(px(10.0))
+                    .line_height(px(14.0))
+                    .text_color(danger())
+                    .child(error),
+            )
+        })
+        .child(
+            div()
+                .id("glass-provider-add")
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(9.0))
+                .cursor_pointer()
+                .when(valid, |this| this.bg(brand()))
+                .when(!valid, |this| this.bg(tint(0x0A)))
+                .on_click(cx.listener(|this, _event, _window, cx| this.save_provider(cx)))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if valid { brand_ink() } else { ink_muted() })
+                        .child("Add provider"),
+                ),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn model_menu_panel(
     models: &[ModelChoice],
@@ -4455,6 +5714,10 @@ fn model_menu_panel(
     thinking: ThinkingLevel,
     thinking_epoch: usize,
     thinking_from: Option<usize>,
+    form: &ProviderForm,
+    provider_editing: bool,
+    provider_active: usize,
+    provider_focus: &[FocusHandle; PROVIDER_FIELDS],
     cx: &mut Context<GlassPreview>,
 ) -> Stateful<Div> {
     let combo_count = models.iter().take_while(|choice| choice.combo).count();
@@ -4483,38 +5746,82 @@ fn model_menu_panel(
         .shadow(glass_shadow())
         .on_click(cx.listener(|_, _event, _window, cx| cx.stop_propagation()))
         .child(
-            div().h(px(26.0)).px(px(10.0)).flex().items_center().child(
-                div()
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ink_muted())
-                    .child("MODEL"),
-            ),
-        )
-        .child(
             div()
-                .id("glass-model-list")
-                .max_h(px(340.0))
+                .h(px(26.0))
+                .px(px(10.0))
                 .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .overflow_y_scroll()
-                .when(combo_count > 0, |this| {
-                    this.child(model_group_label("ROUTER COMBOS", "priority"))
-                })
-                .children(
-                    (0..combo_count).map(|index| model_option(index, &models[index], selected, cx)),
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink_muted())
+                        .child("MODEL"),
                 )
-                .when(combo_count < models.len(), |this| {
-                    this.when(combo_count > 0, |this| {
-                        this.child(model_group_label("MODELS", "direct"))
-                    })
-                })
-                .children(
-                    (combo_count..models.len())
-                        .map(|index| model_option(index, &models[index], selected, cx)),
+                .child(
+                    div()
+                        .id("glass-model-add")
+                        .size(px(20.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(panel_border_soft())
+                        .bg(tint(0x0A))
+                        .cursor_pointer()
+                        .tooltip(hint(if form.open {
+                            "Close the form"
+                        } else {
+                            "Add provider"
+                        }))
+                        .hover(|style| style.bg(hover_wash()))
+                        .active(|style| style.bg(press_wash()))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.toggle_provider_form(cx);
+                        }))
+                        .child(icon(if form.open { "x" } else { "plus" }, 11.0, ink_soft())),
                 ),
         )
+        .when(form.open, |this| {
+            this.child(provider_form_view(
+                form,
+                provider_editing,
+                provider_active,
+                provider_focus,
+                cx.entity(),
+                cx,
+            ))
+        })
+        .when(!form.open, |this| {
+            this.child(
+                div()
+                    .id("glass-model-list")
+                    .max_h(px(340.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .overflow_y_scroll()
+                    .when(combo_count > 0, |this| {
+                        this.child(model_group_label("ROUTER COMBOS", "priority"))
+                    })
+                    .children(
+                        (0..combo_count)
+                            .map(|index| model_option(index, &models[index], selected, cx)),
+                    )
+                    .when(combo_count < models.len(), |this| {
+                        this.when(combo_count > 0, |this| {
+                            this.child(model_group_label("MODELS", "direct"))
+                        })
+                    })
+                    .children(
+                        (combo_count..models.len())
+                            .map(|index| model_option(index, &models[index], selected, cx)),
+                    ),
+            )
+        })
         .child(thinking_section(
             models.get(selected),
             thinking,
@@ -4609,17 +5916,21 @@ fn model_option(
         .on_click(cx.listener(move |this, _event, _window, cx| {
             this.set_model(index, cx);
         }))
-        .child(icon(
-            if choice.combo {
-                "git-branch"
-            } else if choice.local {
-                "monitor"
-            } else {
-                "sparkles"
-            },
-            12.0,
-            if choice.combo { brand() } else { ink_muted() },
-        ))
+        .child(match choice.preset.as_deref().and_then(preset_by_id) {
+            Some(preset) => preset_tile(preset.icon, 16.0).into_any_element(),
+            None => icon(
+                if choice.combo {
+                    "git-branch"
+                } else if choice.local {
+                    "monitor"
+                } else {
+                    "sparkles"
+                },
+                12.0,
+                if choice.combo { brand() } else { ink_muted() },
+            )
+            .into_any_element(),
+        })
         .child(
             div()
                 .flex_1()
@@ -4655,6 +5966,27 @@ fn model_option(
                 ),
         )
         .when(active, |this| this.child(icon("check", 13.0, brand_text())))
+        .when(choice.custom, |this| {
+            let id = choice.id.clone();
+            this.child(
+                div()
+                    .id(("glass-model-remove", index))
+                    .size(px(20.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .tooltip(hint("Remove provider"))
+                    .hover(|style| style.bg(hover_wash()))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.remove_custom_provider(&id, cx);
+                    }))
+                    .child(icon("x", 11.0, ink_muted())),
+            )
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4668,6 +6000,10 @@ fn conversation_header(
     thinking_epoch: usize,
     thinking_from: Option<usize>,
     model_menu: bool,
+    provider_form: &ProviderForm,
+    provider_editing: bool,
+    provider_active: usize,
+    provider_focus: &[FocusHandle; PROVIDER_FIELDS],
     session_map: bool,
     cx: &mut Context<GlassPreview>,
 ) -> Div {
@@ -4778,6 +6114,10 @@ fn conversation_header(
                         thinking,
                         thinking_epoch,
                         thinking_from,
+                        provider_form,
+                        provider_editing,
+                        provider_active,
+                        provider_focus,
                         cx,
                     )))
                 }),
@@ -9687,6 +11027,9 @@ mod tests {
             local: false,
             backend: None,
             endpoint: None,
+            custom: false,
+            declared_levels: None,
+            preset: None,
         }
     }
 
@@ -9716,6 +11059,217 @@ mod tests {
             ladder_for_choice(&choice("gpt-5.5-combo", true)),
             vec![Fast, Balanced, Deep]
         );
+    }
+
+    fn custom_provider(
+        model_id: &str,
+        levels: Vec<ThinkingLevel>,
+        preset: Option<&str>,
+    ) -> CustomProvider {
+        CustomProvider {
+            name: "Test Provider".to_string(),
+            base_url: "http://localhost:9999/v1".to_string(),
+            key: "sk-test".to_string(),
+            model_id: model_id.to_string(),
+            levels,
+            preset: preset.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn provider_form_validation_fails_closed() {
+        let mut form = ProviderForm::new();
+        assert_eq!(
+            validate_provider_form(&form).unwrap_err(),
+            "Provider name is required."
+        );
+        form.name = "DeepSeek".to_string();
+        form.base_url = "api.deepseek.com/v1".to_string();
+        form.model_id = "deepseek-chat".to_string();
+        assert_eq!(
+            validate_provider_form(&form).unwrap_err(),
+            "Base URL must start with http:// or https://."
+        );
+        form.base_url = "https://".to_string();
+        assert!(
+            validate_provider_form(&form).is_err(),
+            "a bare scheme has no host"
+        );
+        form.base_url = "https://api.deepseek.com/v1".to_string();
+        form.model_id = "  ".to_string();
+        assert_eq!(
+            validate_provider_form(&form).unwrap_err(),
+            "Model ID is required."
+        );
+        form.model_id = "deepseek-chat".to_string();
+        let provider = validate_provider_form(&form).expect("a complete form validates");
+        assert_eq!(provider.name, "DeepSeek");
+        assert_eq!(provider.model_id, "deepseek-chat");
+        assert!(provider.key.is_empty(), "the key is optional");
+        // The default toggles are the conservative trio.
+        assert_eq!(
+            provider.levels,
+            vec![
+                ThinkingLevel::Fast,
+                ThinkingLevel::Balanced,
+                ThinkingLevel::Deep
+            ]
+        );
+        assert_eq!(provider.preset, None);
+    }
+
+    #[test]
+    fn provider_form_preset_sticks_only_while_the_url_matches() {
+        let mut form = ProviderForm::new();
+        let ollama = preset_by_id("ollama").expect("ollama preset exists");
+        form.preset = Some(ollama.id.to_string());
+        form.name = ollama.name.to_string();
+        form.base_url = ollama.base_url.to_string();
+        form.model_id = "llama3.3".to_string();
+        assert_eq!(
+            form.effective_preset().map(|preset| preset.id),
+            Some("ollama")
+        );
+        let provider = validate_provider_form(&form).expect("preset form validates");
+        assert_eq!(provider.preset.as_deref(), Some("ollama"));
+        // Editing the URL away (a Docker port, say) reverts to manual.
+        form.base_url = "http://localhost:11435/v1".to_string();
+        assert!(form.effective_preset().is_none());
+        let provider = validate_provider_form(&form).expect("edited form still validates");
+        assert_eq!(provider.preset, None);
+    }
+
+    #[test]
+    fn custom_providers_round_trip_through_the_prefs_json() {
+        let providers = vec![
+            CustomProvider {
+                name: "A \"quoted\" \\ provider é".to_string(),
+                base_url: "https://api.example.com/v1".to_string(),
+                key: "sk-test".to_string(),
+                model_id: "model-one".to_string(),
+                levels: vec![ThinkingLevel::Minimal, ThinkingLevel::Max],
+                preset: Some("gemini".to_string()),
+            },
+            custom_provider("model-two", vec![], None),
+        ];
+        let json = providers_to_json(&providers);
+        assert!(!json.contains('\n'), "the prefs value stays on one line");
+        assert_eq!(parse_custom_providers(&json), providers);
+        // Malformed blobs fail closed to no providers at all.
+        assert!(parse_custom_providers("").is_empty());
+        assert!(parse_custom_providers("not json").is_empty());
+        assert!(parse_custom_providers("[{\"name\":\"x\"").is_empty());
+        assert!(parse_custom_providers("[]").is_empty());
+        // Unknown effort strings and unknown presets are dropped, and an
+        // out-of-order ladder is re-sorted into ladder order.
+        let parsed = parse_custom_providers(
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\",\"levels\":[\"xhigh\",\"ludicrous\",\"auto\",\"low\"],\"preset\":\"bogus\"}]",
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].levels,
+            vec![ThinkingLevel::Fast, ThinkingLevel::Max]
+        );
+        assert_eq!(parsed[0].preset, None);
+    }
+
+    #[test]
+    fn declared_levels_win_over_the_builtin_table() {
+        use ThinkingLevel::{Deep, Fast, Minimal};
+        // Sonnet's built-in ladder is the trio; the declaration replaces it.
+        let provider = custom_provider("claude-sonnet-4.6", vec![Minimal], None);
+        assert_eq!(ladder_for_choice(&custom_choice(&provider)), vec![Minimal]);
+        // No declared levels means no explicit effort support at all.
+        let provider = custom_provider("claude-sonnet-4.6", vec![], None);
+        assert!(ladder_for_choice(&custom_choice(&provider)).is_empty());
+        // Declared subsets keep their declared rungs.
+        let provider = custom_provider("anything", vec![Fast, Deep], None);
+        assert_eq!(
+            ladder_for_choice(&custom_choice(&provider)),
+            vec![Fast, Deep]
+        );
+    }
+
+    #[test]
+    fn custom_merge_dedupes_against_existing_ids() {
+        let mut models = catalog_from_ids(vec!["shared-id".to_string(), "other".to_string()]);
+        let before = models.len();
+        merge_custom_providers(
+            &mut models,
+            &[
+                custom_provider("shared-id", vec![], None),
+                custom_provider("unique-id", vec![], None),
+            ],
+        );
+        assert_eq!(models.len(), before + 1, "only the unique custom is added");
+        let shared = models
+            .iter()
+            .filter(|choice| choice.id == "shared-id")
+            .collect::<Vec<_>>();
+        assert_eq!(shared.len(), 1);
+        assert!(!shared[0].custom, "the gateway entry wins the collision");
+        let unique = models.last().expect("custom appended");
+        assert_eq!(unique.id, "unique-id");
+        assert!(unique.custom);
+        assert_eq!(unique.endpoint.as_deref(), Some("http://localhost:9999/v1"));
+    }
+
+    #[test]
+    fn preset_table_is_internally_consistent() {
+        let mut ids = HashSet::new();
+        for preset in PROVIDER_PRESETS.iter().chain(ROUTER_PRESETS) {
+            assert!(ids.insert(preset.id), "duplicate preset id {}", preset.id);
+            assert!(!preset.name.is_empty());
+            assert!(
+                preset.base_url.starts_with("http://") || preset.base_url.starts_with("https://"),
+                "preset {} has a non-http base URL",
+                preset.id
+            );
+            // Every brand glyph the table names must exist in the icon set.
+            let asset_name = match preset.icon {
+                PresetIcon::Brand(name) => Some(name),
+                PresetIcon::TiledBrand(name, ..) => Some(name),
+                PresetIcon::Monogram(..) => None,
+            };
+            if let Some(name) = asset_name {
+                assert!(
+                    crate::design::icon::asset(&format!("icon/{name}.svg")).is_some(),
+                    "preset {} names missing icon {name}",
+                    preset.id
+                );
+            }
+        }
+        // Only the two local servers are keyless.
+        let keyless: Vec<&str> = PROVIDER_PRESETS
+            .iter()
+            .chain(ROUTER_PRESETS)
+            .filter(|preset| preset.keyless)
+            .map(|preset| preset.id)
+            .collect();
+        assert_eq!(keyless, vec!["ollama", "lmstudio"]);
+        // The Vibe Router preset carries the owner's official mark on its
+        // brand-yellow tile.
+        assert_eq!(
+            preset_by_id("vibe-router").map(|preset| preset.icon),
+            Some(PresetIcon::TiledBrand(
+                "brand-vibe-router",
+                0xFDCC02,
+                0x101010,
+                2.0
+            ))
+        );
+    }
+
+    #[test]
+    fn masked_field_rebases_the_selection_onto_bullets() {
+        let mut selection = InputSelection::default();
+        selection.anchor = 0;
+        selection.head = 3;
+        let (shown, display) = masked_field("sk-test", &selection);
+        assert_eq!(shown, "•••••••");
+        // One bullet is three bytes; the caret lands after the third one.
+        assert_eq!(display.range(&shown), 0..9);
+        assert!(!shown.contains("sk-test"), "the real key never renders");
     }
 
     #[test]

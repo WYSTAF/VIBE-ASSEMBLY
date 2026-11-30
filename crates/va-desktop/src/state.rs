@@ -363,6 +363,13 @@ pub struct WorkbenchState {
     /// Direct Vibe Local / LAN worker endpoint for the selected local model
     /// when the router is offline; `None` routes through the router.
     pub local_endpoint: Option<String>,
+    /// Base URL of the selected custom provider (model menu, Add Provider);
+    /// `Some` bypasses the router entirely for the prompt. Plain http only —
+    /// the transport is a raw TcpStream with no TLS, so https fails closed
+    /// in `planner_config` instead of leaking the model id to the router.
+    pub direct_endpoint: Option<String>,
+    /// Per-model API key for the custom provider, sent as its Bearer token.
+    pub direct_api_key: Option<String>,
     /// Decode throughput reported by the last local completion.
     pub last_tok_per_sec: Option<f32>,
     /// Inference backend reported by the last local completion.
@@ -462,6 +469,8 @@ impl WorkbenchState {
             spend_micros: 0,
             latency_ms: 0,
             local_endpoint: None,
+            direct_endpoint: None,
+            direct_api_key: None,
             last_tok_per_sec: None,
             last_backend: None,
             lock,
@@ -1043,7 +1052,9 @@ impl WorkbenchState {
     /// is re-probed here (not trusted from launch time) so a router that came
     /// up after launch is used immediately. A selected local model with a
     /// reachable endpoint bypasses an offline router and talks directly to
-    /// Vibe Local (or a LAN Pocket Worker).
+    /// Vibe Local (or a LAN Pocket Worker). A selected custom provider
+    /// bypasses the router unconditionally: its base URL is the destination,
+    /// not a fallback.
     fn planner_config(&mut self, text: &str) -> LivePlannerConfig {
         self.router_live = probe_router_alive(&self.router_endpoint);
         let mut config = LivePlannerConfig::default_for(&self.root);
@@ -1057,6 +1068,27 @@ impl WorkbenchState {
         config.offline_mock = !self.router_live;
         config.task_prompt = Some(text.to_string());
         config.reasoning_effort = self.reasoning_effort;
+        if let Some(endpoint) = &self.direct_endpoint {
+            match parse_direct_target(endpoint) {
+                Some((host, port, prefix)) => {
+                    config.router_host = host;
+                    config.router_port = port;
+                    config.router_path = format!("{prefix}/chat/completions");
+                    config.auth = va_core::router_client::RouterAuth {
+                        bearer: self.direct_api_key.clone(),
+                        api_key: None,
+                    };
+                    config.offline_mock = false;
+                }
+                None => {
+                    // https or malformed: the raw-HTTP transport cannot
+                    // speak TLS, so fail closed to the offline mock rather
+                    // than sending a foreign model id to the router.
+                    config.offline_mock = true;
+                }
+            }
+            return config;
+        }
         if !self.router_live {
             if let Some((host, port)) = self.local_endpoint.as_deref().and_then(parse_local_target)
             {
@@ -2515,6 +2547,30 @@ fn parse_local_target(endpoint: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
+/// Parse a custom provider base URL into (host, port, path prefix). Only
+/// plain http parses — the transport has no TLS — so https and anything
+/// malformed fail closed to `None`. The port defaults to 80 and the path
+/// prefix (e.g. `/v1`) is preserved for the caller to append
+/// `/chat/completions` to.
+fn parse_direct_target(endpoint: &str) -> Option<(String, u16, String)> {
+    let rest = endpoint
+        .trim()
+        .strip_prefix("http://")?
+        .trim_end_matches('/');
+    let (authority, prefix) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok()?),
+        None => (authority, 80),
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host.to_string(), port, prefix))
+}
+
 fn model_choices(root: &Path, current: &str) -> Vec<String> {
     let mut models = vec![
         "auto-combo".to_string(),
@@ -2658,6 +2714,60 @@ mod tests {
         assert_eq!(parse_local_target("http://host:99999"), None);
         assert_eq!(parse_local_target("http://:20129"), None);
         assert_eq!(parse_local_target("http://host/path:20129"), None);
+    }
+
+    #[test]
+    fn direct_targets_parse_and_fail_closed() {
+        assert_eq!(
+            parse_direct_target("http://localhost:1234/v1"),
+            Some(("localhost".to_string(), 1234, "/v1".to_string()))
+        );
+        assert_eq!(
+            parse_direct_target("http://127.0.0.1:20128/v1"),
+            Some(("127.0.0.1".to_string(), 20128, "/v1".to_string()))
+        );
+        assert_eq!(
+            parse_direct_target("http://example.com"),
+            Some(("example.com".to_string(), 80, String::new()))
+        );
+        assert_eq!(
+            parse_direct_target("http://localhost:11434/v1/"),
+            Some(("localhost".to_string(), 11434, "/v1".to_string()))
+        );
+        // https cannot be served by the raw-HTTP transport: fail closed.
+        assert_eq!(parse_direct_target("https://api.openai.com/v1"), None);
+        assert_eq!(parse_direct_target("http://host:0/v1"), None);
+        assert_eq!(parse_direct_target("http://:1234/v1"), None);
+        assert_eq!(parse_direct_target("garbage"), None);
+    }
+
+    #[test]
+    fn direct_endpoint_routes_the_planner_to_the_provider_with_its_key() {
+        let dir = temp_workspace("direct-route");
+        let mut state = state_for(&dir);
+        state.router_endpoint = "127.0.0.1:1".to_string(); // provably offline
+        state.router_live = false;
+        state.set_model("deepseek-chat".to_string());
+        state.direct_endpoint = Some("http://localhost:9999/v1".to_string());
+        state.direct_api_key = Some("sk-test".to_string());
+
+        let config = state.planner_config("hello");
+        assert_eq!(config.router_host, "localhost");
+        assert_eq!(config.router_port, 9999);
+        assert_eq!(config.router_path, "/v1/chat/completions");
+        assert!(
+            !config.offline_mock,
+            "an http provider target is a live run"
+        );
+        assert_eq!(config.model.as_deref(), Some("deepseek-chat"));
+        assert_eq!(config.auth.bearer.as_deref(), Some("sk-test"));
+
+        // An https provider cannot be reached by the raw transport; the
+        // planner fails closed to the mock instead of using the router.
+        state.direct_endpoint = Some("https://api.example.com/v1".to_string());
+        let config = state.planner_config("hello");
+        assert!(config.offline_mock, "https direct targets fail closed");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
