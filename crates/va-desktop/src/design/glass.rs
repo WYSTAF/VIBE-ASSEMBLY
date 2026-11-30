@@ -814,6 +814,43 @@ fn snapshot_repo() -> RepoSnapshot {
     let Some(root) = repo_root() else {
         return RepoSnapshot::default();
     };
+    snapshot_repo_at(root)
+}
+
+/// The snapshot the app should show: with a start folder (an active
+/// workspace's first folder) the checkout containing it wins; without
+/// one, the launch checkout — exactly what the app did before workspaces
+/// existed.
+fn snapshot_for(start: Option<&Path>) -> RepoSnapshot {
+    match start {
+        Some(folder) => snapshot_repo_for(folder),
+        None => snapshot_repo(),
+    }
+}
+
+/// Snapshot the checkout containing `folder`, walking up for `.git` the
+/// way the launch probe does. A folder outside any checkout still names
+/// itself as the root — the workspace is real even when git is not —
+/// with every git field left unknown rather than invented.
+fn snapshot_repo_for(folder: &Path) -> RepoSnapshot {
+    let mut dir = folder;
+    loop {
+        if dir.join(".git").exists() {
+            return snapshot_repo_at(dir.to_path_buf());
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => {
+                return RepoSnapshot {
+                    root: Some(folder.to_path_buf()),
+                    ..RepoSnapshot::default()
+                }
+            }
+        }
+    }
+}
+
+fn snapshot_repo_at(root: PathBuf) -> RepoSnapshot {
     let branch = git_output(&root, &["branch", "--show-current"])
         .filter(|name| !name.is_empty())
         .or_else(|| {
@@ -3068,6 +3105,15 @@ pub struct GlassPreview {
     provider_active: usize,
     provider_focus: [FocusHandle; PROVIDER_FIELDS],
     session_map: bool,
+    workspaces: Vec<Workspace>,
+    active_workspace: Option<String>,
+    /// The active workspace's first folder: where the repo snapshot
+    /// points while a workspace is active. `None` restores the launch
+    /// checkout — the pre-workspace behaviour.
+    repo_start: Option<PathBuf>,
+    /// File paths from the active workspace's index scan; empty while
+    /// indexing is off or no workspace is active.
+    workspace_files: Vec<PathBuf>,
     repo: RepoSnapshot,
     live: Option<WorkbenchState>,
     web_search: bool,
@@ -3129,6 +3175,13 @@ impl GlassPreview {
         let live = load_live(mode);
         let chats = initial_chats(&live);
         let next_chat = chats.len() as u64;
+        let (workspaces, active_workspace) = stored_workspaces();
+        let repo_start = active_workspace.as_ref().and_then(|id| {
+            workspaces
+                .iter()
+                .find(|workspace| &workspace.id == id)
+                .and_then(|workspace| workspace.folders.first().cloned())
+        });
         let custom_providers = stored_custom_providers();
         let mut models = fallback_models();
         merge_custom_providers(&mut models, &custom_providers);
@@ -3182,6 +3235,10 @@ impl GlassPreview {
                 cx.focus_handle(),
             ],
             session_map: false,
+            workspaces,
+            active_workspace,
+            repo_start,
+            workspace_files: Vec::new(),
             repo: RepoSnapshot::default(),
             live,
             web_search: false,
@@ -3204,6 +3261,10 @@ impl GlassPreview {
         };
         preview.refresh_models(cx);
         preview.refresh_repo(cx);
+        // A restored active workspace owns the visible context from the
+        // first frame: settle the open chat into it and run its index.
+        preview.settle_context_chat();
+        preview.refresh_workspace_index(cx);
         preview
     }
 
@@ -3818,10 +3879,18 @@ impl GlassPreview {
     }
 
     fn start_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The blank-draft reuse and the new chat both belong to the
+        // visible context: a quick task's empty draft must not swallow a
+        // chat started inside a workspace, or the other way round.
+        let context = self.active_workspace.clone();
         let blank = self
             .chats
             .iter()
-            .find(|chat| matches!(chat.kind, ChatKind::New) && chat.title == "New chat")
+            .find(|chat| {
+                matches!(chat.kind, ChatKind::New)
+                    && chat.title == "New chat"
+                    && chat_in_context(chat, context.as_deref())
+            })
             .map(|chat| chat.id);
         let id = match blank {
             // An untouched draft is already waiting; typing belongs there.
@@ -3838,7 +3907,7 @@ impl GlassPreview {
                         files: 0,
                         group: ChatGroup::Today,
                         kind: ChatKind::New,
-                        workspace_id: None,
+                        workspace_id: context.clone(),
                     },
                 );
                 id
@@ -4055,16 +4124,156 @@ impl GlassPreview {
         }
         self.repo.loading = true;
         cx.notify();
+        let start = self.repo_start.clone();
         cx.spawn(async move |this, cx| {
             let mut snapshot = cx
                 .background_executor()
-                .spawn(async { snapshot_repo() })
+                .spawn(async move { snapshot_for(start.as_deref()) })
                 .await;
             this.update(cx, |this, cx| {
                 snapshot.pushing = this.repo.pushing;
                 snapshot.note = this.repo.note.clone();
                 snapshot.note_error = this.repo.note_error;
                 this.repo = snapshot;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn active_workspace_ref(&self) -> Option<&Workspace> {
+        let id = self.active_workspace.as_deref()?;
+        self.workspaces.iter().find(|workspace| workspace.id == id)
+    }
+
+    fn persist_workspaces(&self) {
+        store_workspaces(&self.workspaces, self.active_workspace.as_deref());
+    }
+
+    /// Point the repo snapshot at the active workspace's first folder —
+    /// or back at the launch checkout when none is active — and re-read
+    /// it, so branch, status, and the GitHub panel follow the switch.
+    fn retarget_repo(&mut self, cx: &mut Context<Self>) {
+        self.repo_start = self
+            .active_workspace_ref()
+            .and_then(|workspace| workspace.folders.first().cloned());
+        self.refresh_repo(cx);
+    }
+
+    fn activate_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_workspace.as_deref() == Some(id)
+            || !self.workspaces.iter().any(|workspace| workspace.id == id)
+        {
+            return;
+        }
+        self.active_workspace = Some(id.to_string());
+        self.persist_workspaces();
+        self.retarget_repo(cx);
+        self.refresh_workspace_index(cx);
+        self.settle_context_chat();
+        window.focus(&self.composer_focus);
+        cx.notify();
+    }
+
+    /// Back to quick tasks: no workspace active, the launch checkout in
+    /// the snapshot, and no index held.
+    fn deactivate_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_workspace.is_none() {
+            return;
+        }
+        self.active_workspace = None;
+        self.persist_workspaces();
+        self.retarget_repo(cx);
+        self.refresh_workspace_index(cx);
+        self.settle_context_chat();
+        window.focus(&self.composer_focus);
+        cx.notify();
+    }
+
+    fn delete_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.workspaces.iter().any(|workspace| workspace.id == id) {
+            return;
+        }
+        self.workspaces.retain(|workspace| workspace.id != id);
+        // Deleting a workspace never deletes its chats: they fall back
+        // to quick tasks with their history intact.
+        for chat in &mut self.chats {
+            if chat.workspace_id.as_deref() == Some(id) {
+                chat.workspace_id = None;
+            }
+        }
+        if self.active_workspace.as_deref() == Some(id) {
+            self.active_workspace = None;
+            self.retarget_repo(cx);
+            self.refresh_workspace_index(cx);
+        }
+        self.persist_workspaces();
+        self.settle_context_chat();
+        cx.notify();
+    }
+
+    /// Keep the open chat inside the visible context after a switch:
+    /// select the context's first chat, or start a fresh one when the
+    /// context is empty — a new workspace opens on a new chat, the way
+    /// a new project does.
+    fn settle_context_chat(&mut self) {
+        let context = self.active_workspace.clone();
+        if self
+            .chats
+            .iter()
+            .any(|chat| chat.id == self.active_chat && chat_in_context(chat, context.as_deref()))
+        {
+            return;
+        }
+        self.park_draft();
+        let existing = self
+            .chats
+            .iter()
+            .find(|chat| chat_in_context(chat, context.as_deref()))
+            .map(|chat| chat.id);
+        if let Some(id) = existing {
+            self.active_chat = id;
+        } else {
+            let id = self.next_chat;
+            self.next_chat += 1;
+            self.chats.insert(
+                0,
+                ChatThread {
+                    id,
+                    title: "New chat".to_string(),
+                    meta: "draft · no files".to_string(),
+                    files: 0,
+                    group: ChatGroup::Today,
+                    kind: ChatKind::New,
+                    workspace_id: context.clone(),
+                },
+            );
+            self.active_chat = id;
+        }
+        self.restore_draft(self.active_chat);
+        self.ensure_selected_change();
+        self.chat_epoch += 1;
+        self.thread_settled = false;
+    }
+
+    /// Run the active workspace's index scan off the UI thread. With
+    /// indexing off (or no workspace active) no file list is held.
+    fn refresh_workspace_index(&mut self, cx: &mut Context<Self>) {
+        let folders = match self.active_workspace_ref() {
+            Some(workspace) if workspace.index_enabled => workspace.folders.clone(),
+            _ => {
+                self.workspace_files = Vec::new();
+                return;
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { scan_workspace_files(&folders) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.workspace_files = files;
                 cx.notify();
             })
             .ok();
@@ -4085,6 +4294,7 @@ impl GlassPreview {
         self.repo.note_error = false;
         cx.notify();
         let has_upstream = self.repo.upstream.is_some();
+        let start = self.repo_start.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -4092,7 +4302,7 @@ impl GlassPreview {
                 .await;
             let mut snapshot = cx
                 .background_executor()
-                .spawn(async { snapshot_repo() })
+                .spawn(async move { snapshot_for(start.as_deref()) })
                 .await;
             this.update(cx, |this, cx| {
                 snapshot.pushing = false;
@@ -4313,6 +4523,9 @@ impl Render for GlassPreview {
         let all_runs = self.all_runs;
         let applied = self.applied_chats.contains(&self.active_chat);
         let chats = self.chats.clone();
+        // The rail lists only the visible context's chats: the active
+        // workspace's, or quick tasks when none is active.
+        let visible_chats = chats_in_context(&chats, self.active_workspace.as_deref());
         let active_chat = self.active_chat;
         let chat_epoch = self.chat_epoch;
         let model = self.model;
@@ -4328,7 +4541,12 @@ impl Render for GlassPreview {
         let provider_focus = self.provider_focus.clone();
         let session_map = self.session_map;
         let web_search = self.web_search;
-        let workspace = workspace_name(self.repo.root.as_deref());
+        // The status bar names the active workspace; with none active it
+        // falls back to the checkout folder name, as before.
+        let workspace = self
+            .active_workspace_ref()
+            .map(|workspace| workspace.name.clone())
+            .or_else(|| workspace_name(self.repo.root.as_deref()));
         let attachments = self.attachments.clone();
         let chat = self.active_thread().clone();
         let context_used = self.context_used(chat.files);
@@ -4435,7 +4653,7 @@ impl Render for GlassPreview {
                             .gap(px(12.0))
                             .px(px(14.0))
                             .pb(px(8.0))
-                            .child(rail(&chats, active_chat, cx))
+                            .child(rail(&visible_chats, active_chat, cx))
                             .child(
                                 div()
                                     .flex_1()
