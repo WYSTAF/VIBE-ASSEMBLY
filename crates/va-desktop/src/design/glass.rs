@@ -2450,6 +2450,41 @@ fn provider_form_valid(form: &ProviderForm) -> bool {
     validate_provider_form(form).is_ok()
 }
 
+/// The New Workspace panel's state: one text field (the name), the
+/// folder list, the colour choice, and the index toggle. A fresh form
+/// opens on the first palette colour with indexing on — the project
+/// defaults; quick tasks remain the no-setup path.
+#[derive(Clone, Default)]
+struct WorkspaceForm {
+    open: bool,
+    name: String,
+    selection: InputSelection,
+    folders: Vec<PathBuf>,
+    color: usize,
+    index_enabled: bool,
+    error: Option<String>,
+}
+
+impl WorkspaceForm {
+    fn new() -> Self {
+        Self {
+            index_enabled: true,
+            ..Self::default()
+        }
+    }
+}
+
+fn workspace_form_valid(form: &WorkspaceForm) -> bool {
+    build_workspace(
+        String::new(),
+        &form.name,
+        form.folders.clone(),
+        form.color,
+        form.index_enabled,
+    )
+    .is_ok()
+}
+
 /// Render-ready masked view of the API key field: one bullet per real
 /// character, with the selection re-based onto bullet byte offsets so the
 /// shared input renderer places its caret and highlight correctly. The real
@@ -3063,6 +3098,7 @@ enum InputTarget {
     Composer,
     Search,
     Provider(usize),
+    Workspace,
 }
 
 pub struct GlassPreview {
@@ -3104,6 +3140,9 @@ pub struct GlassPreview {
     provider_editing: bool,
     provider_active: usize,
     provider_focus: [FocusHandle; PROVIDER_FIELDS],
+    workspace_form: WorkspaceForm,
+    workspace_editing: bool,
+    workspace_focus: FocusHandle,
     session_map: bool,
     workspaces: Vec<Workspace>,
     active_workspace: Option<String>,
@@ -3234,6 +3273,9 @@ impl GlassPreview {
                 cx.focus_handle(),
                 cx.focus_handle(),
             ],
+            workspace_form: WorkspaceForm::default(),
+            workspace_editing: false,
+            workspace_focus: cx.focus_handle(),
             session_map: false,
             workspaces,
             active_workspace,
@@ -3407,6 +3449,8 @@ impl GlassPreview {
     fn input_target(&self) -> InputTarget {
         if self.search_open {
             InputTarget::Search
+        } else if self.workspace_form.open && self.workspace_editing {
+            InputTarget::Workspace
         } else if self.model_menu && self.provider_form.open && self.provider_editing {
             InputTarget::Provider(self.provider_active)
         } else {
@@ -3421,6 +3465,7 @@ impl GlassPreview {
                 self.provider_form.field(field),
                 &self.provider_form.selections[field],
             ),
+            InputTarget::Workspace => (&self.workspace_form.name, &self.workspace_form.selection),
             InputTarget::Composer => (&self.draft, &self.draft_selection),
         }
     }
@@ -3443,6 +3488,16 @@ impl GlassPreview {
                 // Typing supersedes the last validation error.
                 if self.provider_form.field(field) != previous {
                     self.provider_form.error = None;
+                }
+            }
+            InputTarget::Workspace => {
+                let previous = self.workspace_form.name.clone();
+                edit(
+                    &mut self.workspace_form.name,
+                    &mut self.workspace_form.selection,
+                );
+                if self.workspace_form.name != previous {
+                    self.workspace_form.error = None;
                 }
             }
             InputTarget::Composer => {
@@ -4118,6 +4173,113 @@ impl GlassPreview {
         cx.notify();
     }
 
+    fn open_workspace_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace_form = WorkspaceForm {
+            open: true,
+            ..WorkspaceForm::new()
+        };
+        self.workspace_editing = true;
+        self.model_menu = false;
+        window.focus(&self.workspace_focus);
+        cx.notify();
+    }
+
+    fn close_workspace_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace_form.open = false;
+        self.workspace_editing = false;
+        window.focus(&self.composer_focus);
+        cx.notify();
+    }
+
+    fn on_workspace_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.is_held {
+            return;
+        }
+        if self.text_shortcut(&event.keystroke, cx) {
+            cx.notify();
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" => self.create_workspace(window, cx),
+            "escape" => self.close_workspace_form(window, cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn create_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let form = &self.workspace_form;
+        let workspace = match build_workspace(
+            new_workspace_id(),
+            &form.name,
+            form.folders.clone(),
+            form.color,
+            form.index_enabled,
+        ) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                self.workspace_form.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let id = workspace.id.clone();
+        self.workspaces.push(workspace);
+        self.workspace_form.open = false;
+        self.workspace_editing = false;
+        // A created workspace becomes the active one: activation stores
+        // the list with the active id, retargets the repo, settles the
+        // chat context, and focuses the composer.
+        self.activate_workspace(&id, window, cx);
+    }
+
+    fn add_workspace_folder(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add source folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                for path in paths {
+                    if !this.workspace_form.folders.contains(&path) {
+                        this.workspace_form.folders.push(path);
+                    }
+                }
+                this.workspace_form.error = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_workspace_folder(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.workspace_form.folders.len() {
+            self.workspace_form.folders.remove(index);
+            cx.notify();
+        }
+    }
+
+    fn set_workspace_color(&mut self, color: usize, cx: &mut Context<Self>) {
+        self.workspace_form.color = color.min(WORKSPACE_COLORS.len() - 1);
+        cx.notify();
+    }
+
+    fn toggle_workspace_index(&mut self, cx: &mut Context<Self>) {
+        self.workspace_form.index_enabled = !self.workspace_form.index_enabled;
+        cx.notify();
+    }
+
     fn refresh_repo(&mut self, cx: &mut Context<Self>) {
         if self.repo.loading {
             return;
@@ -4539,6 +4701,16 @@ impl Render for GlassPreview {
         let provider_editing = self.provider_editing;
         let provider_active = self.provider_active;
         let provider_focus = self.provider_focus.clone();
+        let workspace_form = self.workspace_form.clone();
+        let workspace_editing = self.workspace_editing;
+        let workspace_focus = self.workspace_focus.clone();
+        let workspaces = self.workspaces.clone();
+        let active_workspace = self.active_workspace.clone();
+        let indexed_files = self.workspace_files.len();
+        let quick_count = chats
+            .iter()
+            .filter(|chat| chat.workspace_id.is_none())
+            .count();
         let session_map = self.session_map;
         let web_search = self.web_search;
         // The status bar names the active workspace; with none active it
@@ -4580,6 +4752,7 @@ impl Render for GlassPreview {
         let composer_focused = composer_focus.is_focused(window);
         let search_focused = search_focus.is_focused(window);
         let entity = cx.entity();
+        let workspace_entity = entity.clone();
         if !self.thread_settled {
             // The composer's attachment row reserves height in the same layout
             // that first measures the thread, so pin the latest turn from here
@@ -4653,7 +4826,15 @@ impl Render for GlassPreview {
                             .gap(px(12.0))
                             .px(px(14.0))
                             .pb(px(8.0))
-                            .child(rail(&visible_chats, active_chat, cx))
+                            .child(rail(
+                                &visible_chats,
+                                active_chat,
+                                &workspaces,
+                                active_workspace.as_deref(),
+                                quick_count,
+                                indexed_files,
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -4740,7 +4921,7 @@ impl Render for GlassPreview {
                         &self.drawer_scroll,
                         cx,
                     ));
-                if search_open {
+                let content = if search_open {
                     content.child(search_overlay(
                         SearchState {
                             epoch: search_epoch,
@@ -4751,6 +4932,19 @@ impl Render for GlassPreview {
                             focus: search_focus,
                             entity,
                             files: chat.files,
+                        },
+                        cx,
+                    ))
+                } else {
+                    content
+                };
+                if workspace_form.open {
+                    content.child(workspace_overlay(
+                        WorkspaceOverlayState {
+                            form: workspace_form,
+                            editing: workspace_editing,
+                            focus: workspace_focus,
+                            entity: workspace_entity,
                         },
                         cx,
                     ))
@@ -5360,7 +5554,19 @@ fn account_avatar() -> Div {
 
 // --------------------------------------------------------------------- rail
 
-fn rail(chats: &[ChatThread], active_chat: u64, cx: &mut Context<GlassPreview>) -> Div {
+#[allow(clippy::too_many_arguments)]
+fn rail(
+    chats: &[ChatThread],
+    active_chat: u64,
+    workspaces: &[Workspace],
+    active_workspace: Option<&str>,
+    quick_count: usize,
+    indexed_files: usize,
+    cx: &mut Context<GlassPreview>,
+) -> Div {
+    let active_ref = workspaces
+        .iter()
+        .find(|workspace| Some(workspace.id.as_str()) == active_workspace);
     div()
         .w(px(262.0))
         .h_full()
@@ -5375,6 +5581,56 @@ fn rail(chats: &[ChatThread], active_chat: u64, cx: &mut Context<GlassPreview>) 
         .border_1()
         .border_color(panel_border())
         .shadow(panel_shadow())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(28.0))
+                .px(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink())
+                        .child("Workspaces"),
+                )
+                .child(div().flex_1())
+                .child(bare_icon(
+                    "glass-workspace-new",
+                    "plus",
+                    "New workspace",
+                    |this, window, cx| this.open_workspace_form(window, cx),
+                    cx,
+                )),
+        )
+        .child(div().h(px(4.0)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .when(workspaces.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .text_size(px(10.5))
+                            .text_color(ink_muted())
+                            .child("No workspaces yet — projects live here."),
+                    )
+                })
+                .children(workspaces.iter().enumerate().map(|(index, workspace)| {
+                    workspace_row(
+                        workspace,
+                        index,
+                        active_workspace == Some(workspace.id.as_str()),
+                        cx,
+                    )
+                }))
+                .child(quick_tasks_row(active_workspace.is_none(), quick_count, cx)),
+        )
+        .child(div().h(px(12.0)))
         .child(
             div()
                 .flex()
@@ -5428,7 +5684,186 @@ fn rail(chats: &[ChatThread], active_chat: u64, cx: &mut Context<GlassPreview>) 
             ),
         )
         .child(div().flex_1())
-        .child(project_chip())
+        .child(project_chip(active_ref, indexed_files))
+}
+
+/// One workspace in the rail: a folder tile tinted with the workspace's
+/// colour, its name, and where it lives. The row recipe matches the chat
+/// rows — the active one takes the same tinted, bordered fill — with a
+/// small × that deletes the workspace (its chats become quick tasks).
+fn workspace_row(
+    workspace: &Workspace,
+    index: usize,
+    active: bool,
+    cx: &mut Context<GlassPreview>,
+) -> Stateful<Div> {
+    let id = workspace.id.clone();
+    let remove_id = workspace.id.clone();
+    let hex = WORKSPACE_COLORS[workspace.color % WORKSPACE_COLORS.len()];
+    let meta = match workspace.folders.len() {
+        0 => "No folders".to_string(),
+        1 => workspace
+            .folders
+            .first()
+            .and_then(|folder| folder.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| workspace.folders[0].to_string_lossy().into_owned()),
+        count => format!("{count} folders"),
+    };
+    div()
+        .id(("glass-workspace-row", index))
+        .flex()
+        .items_center()
+        .gap(px(9.0))
+        .h(px(CHAT_ROW))
+        .px(px(8.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(if active {
+            brand_line()
+        } else {
+            rgba(0x00000000)
+        })
+        .cursor_pointer()
+        .when(active, |this| this.bg(brand_tint()))
+        .when(!active, |this| {
+            this.hover(|style| style.bg(hover_wash()))
+                .active(|style| style.bg(press_wash()))
+        })
+        .on_click(cx.listener(move |this, _event, window, cx| {
+            this.activate_workspace(&id, window, cx);
+        }))
+        .child(
+            div()
+                .size(px(24.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .bg(veil(hex, 0x24))
+                .child(icon("folder", 12.0, rgb(hex))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .when(active, |this| {
+                            this.font_weight(FontWeight::SEMIBOLD).text_color(ink())
+                        })
+                        .when(!active, |this| this.text_color(ink_soft()))
+                        .child(ellipsize(&workspace.name, 24)),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(10.5))
+                        .text_color(ink_muted())
+                        .child(meta),
+                ),
+        )
+        .child(
+            div()
+                .id(("glass-workspace-remove", index))
+                .size(px(20.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .tooltip(hint("Delete workspace"))
+                .hover(|style| style.bg(hover_wash()))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.delete_workspace(&remove_id, cx);
+                }))
+                .child(icon("x", 11.0, ink_muted())),
+        )
+}
+
+/// The quick-tasks context: every chat with no workspace. It is a row in
+/// the same list because it behaves like one — clicking it leaves
+/// whatever workspace is active and lands on the no-setup chats.
+fn quick_tasks_row(active: bool, count: usize, cx: &mut Context<GlassPreview>) -> Stateful<Div> {
+    let meta = if count == 1 {
+        "1 chat · no setup".to_string()
+    } else {
+        format!("{count} chats · no setup")
+    };
+    div()
+        .id("glass-quick-tasks")
+        .flex()
+        .items_center()
+        .gap(px(9.0))
+        .h(px(CHAT_ROW))
+        .px(px(8.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(if active {
+            brand_line()
+        } else {
+            rgba(0x00000000)
+        })
+        .cursor_pointer()
+        .when(active, |this| this.bg(brand_tint()))
+        .when(!active, |this| {
+            this.hover(|style| style.bg(hover_wash()))
+                .active(|style| style.bg(press_wash()))
+        })
+        .on_click(cx.listener(move |this, _event, window, cx| {
+            this.deactivate_workspace(window, cx);
+        }))
+        .child(
+            div()
+                .size(px(24.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .bg(if active { rgba(0xFDCC0226) } else { well() })
+                .child(icon(
+                    "sparkles",
+                    12.0,
+                    if active { brand() } else { ink_muted() },
+                )),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .when(active, |this| {
+                            this.font_weight(FontWeight::SEMIBOLD).text_color(ink())
+                        })
+                        .when(!active, |this| this.text_color(ink_soft()))
+                        .child("Quick tasks"),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(10.5))
+                        .text_color(ink_muted())
+                        .child(meta),
+                ),
+        )
+        .when(active, |this| {
+            this.child(div().size(px(5.0)).rounded_full().bg(brand()))
+        })
 }
 
 fn chat_section_label(label: &'static str) -> Div {
@@ -5517,7 +5952,33 @@ fn chat_row(chat: &ChatThread, active: bool, cx: &mut Context<GlassPreview>) -> 
         })
 }
 
-fn project_chip() -> Stateful<Div> {
+/// The rail's footer chip: with a workspace active it names the
+/// workspace and reports its index; with none it keeps the launch
+/// checkout's standing label.
+fn project_chip(workspace: Option<&Workspace>, indexed_files: usize) -> Stateful<Div> {
+    let (title, meta, tile_bg, tile_color) = match workspace {
+        Some(workspace) => {
+            let hex = WORKSPACE_COLORS[workspace.color % WORKSPACE_COLORS.len()];
+            let folder = workspace
+                .folders
+                .first()
+                .and_then(|folder| folder.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let meta = if workspace.index_enabled {
+                format!("{folder} · {indexed_files} files indexed")
+            } else {
+                format!("{folder} · index off")
+            };
+            (workspace.name.clone(), meta, veil(hex, 0x24), rgb(hex))
+        }
+        None => (
+            "vibe-assembly".to_string(),
+            "src · 24 files · local".to_string(),
+            well(),
+            ink_muted(),
+        ),
+    };
     div()
         .id("glass-project")
         .flex()
@@ -5537,8 +5998,8 @@ fn project_chip() -> Stateful<Div> {
                 .items_center()
                 .justify_center()
                 .rounded(px(7.0))
-                .bg(well())
-                .child(icon("folder", 13.0, ink_muted())),
+                .bg(tile_bg)
+                .child(icon("folder", 13.0, tile_color)),
         )
         .child(
             div()
@@ -5549,16 +6010,18 @@ fn project_chip() -> Stateful<Div> {
                 .gap(px(1.0))
                 .child(
                     div()
+                        .truncate()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ink_soft())
-                        .child("vibe-assembly"),
+                        .child(title),
                 )
                 .child(
                     div()
+                        .truncate()
                         .text_size(px(10.0))
                         .text_color(ink_muted())
-                        .child("src · 24 files · local"),
+                        .child(meta),
                 ),
         )
 }
@@ -6422,6 +6885,424 @@ fn provider_form_view(
                         .text_color(if valid { brand_ink() } else { ink_muted() })
                         .child("Add provider"),
                 ),
+        )
+}
+
+// ------------------------------------------------------- workspace overlay
+
+struct WorkspaceOverlayState {
+    form: WorkspaceForm,
+    editing: bool,
+    focus: FocusHandle,
+    entity: Entity<GlassPreview>,
+}
+
+/// The New Workspace panel: a centred sheet over a scrim, built like the
+/// search overlay from plain Liquid Glass parts — one name field, the
+/// source-folder list, a colour row, and the index toggle. Deliberately
+/// simple; the owner plans a dedicated design pass over it later.
+fn workspace_overlay(
+    state: WorkspaceOverlayState,
+    cx: &mut Context<GlassPreview>,
+) -> impl IntoElement {
+    let WorkspaceOverlayState {
+        form,
+        editing,
+        focus,
+        entity,
+    } = state;
+    let valid = workspace_form_valid(&form);
+    div()
+        .id("glass-workspace-overlay")
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .justify_center()
+        .items_center()
+        .bg(sheet_scrim())
+        .occlude()
+        .on_click(cx.listener(|this, _event, window, cx| {
+            this.close_workspace_form(window, cx);
+        }))
+        .child(
+            div()
+                .id("glass-workspace-panel")
+                .w(px(480.0))
+                .max_h(px(620.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(18.0))
+                .bg(sheet_fill())
+                .border_1()
+                .border_color(glass_border())
+                .shadow(glass_shadow())
+                .track_focus(&focus)
+                .on_key_down(cx.listener(GlassPreview::on_workspace_key))
+                .on_click(cx.listener(|_, _event, _window, cx| cx.stop_propagation()))
+                .child(
+                    div()
+                        .h(px(52.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(16.0))
+                        .border_b_1()
+                        .border_color(tint(0x14))
+                        .child(icon("folder", 15.0, brand()))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink())
+                                .child("New workspace"),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("glass-workspace-close")
+                                .size(px(22.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(hover_wash()))
+                                .active(|style| style.bg(press_wash()))
+                                .tooltip(hint("Cancel"))
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.close_workspace_form(window, cx);
+                                }))
+                                .child(icon("x", 12.0, ink_muted())),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("glass-workspace-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .px(px(16.0))
+                        .py(px(14.0))
+                        .child(workspace_name_field(
+                            &form,
+                            editing,
+                            focus.clone(),
+                            entity,
+                            cx,
+                        ))
+                        .child(workspace_folders_block(&form, cx))
+                        .child(workspace_color_block(&form, cx))
+                        .child(workspace_index_row(&form, cx))
+                        .when_some(form.error.clone(), |this, error| {
+                            this.child(
+                                div()
+                                    .px(px(2.0))
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.0))
+                                    .text_color(danger())
+                                    .child(error),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .border_t_1()
+                        .border_color(tint(0x14))
+                        .child(
+                            div()
+                                .id("glass-workspace-cancel")
+                                .h(px(30.0))
+                                .px(px(14.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(9.0))
+                                .border_1()
+                                .border_color(panel_border_soft())
+                                .cursor_pointer()
+                                .hover(|style| style.bg(hover_wash()))
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.close_workspace_form(window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ink_soft())
+                                        .child("Cancel"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("glass-workspace-create")
+                                .h(px(30.0))
+                                .px(px(14.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(9.0))
+                                .cursor_pointer()
+                                .when(valid, |this| this.bg(brand()))
+                                .when(!valid, |this| this.bg(tint(0x0A)))
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.create_workspace(window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if valid { brand_ink() } else { ink_muted() })
+                                        .child("Create workspace"),
+                                ),
+                        ),
+                ),
+        )
+}
+
+fn workspace_name_field(
+    form: &WorkspaceForm,
+    editing: bool,
+    focus: FocusHandle,
+    entity: Entity<GlassPreview>,
+    cx: &mut Context<GlassPreview>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            div()
+                .px(px(2.0))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink_muted())
+                .child("WORKSPACE NAME"),
+        )
+        .child(
+            div()
+                .id("glass-workspace-name")
+                .relative()
+                .h(px(30.0))
+                .px(px(9.0))
+                .flex()
+                .items_center()
+                .rounded(px(9.0))
+                .bg(tint(0x0A))
+                .border_1()
+                .border_color(if editing {
+                    brand_line()
+                } else {
+                    panel_border_soft()
+                })
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.workspace_editing = true;
+                    window.focus(&this.workspace_focus);
+                    cx.notify();
+                }))
+                .child(input_text(
+                    &form.name,
+                    &form.selection,
+                    editing,
+                    "e.g. Vibe Assembly",
+                    11.5,
+                    true,
+                    &[],
+                ))
+                .child(input_bridge(entity, focus)),
+        )
+}
+
+fn workspace_folders_block(form: &WorkspaceForm, cx: &mut Context<GlassPreview>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            div()
+                .px(px(2.0))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink_muted())
+                .child("SOURCE FOLDERS"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .children(form.folders.iter().enumerate().map(|(index, folder)| {
+                    div()
+                        .id(("glass-workspace-folder", index))
+                        .h(px(30.0))
+                        .px(px(9.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(tint(0x0A))
+                        .border_1()
+                        .border_color(panel_border_soft())
+                        .child(icon("folder", 12.0, ink_muted()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(ink_soft())
+                                .child(ellipsize(&folder.to_string_lossy(), 56)),
+                        )
+                        .child(
+                            div()
+                                .id(("glass-workspace-folder-remove", index))
+                                .size(px(20.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .tooltip(hint("Remove folder"))
+                                .hover(|style| style.bg(hover_wash()))
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_workspace_folder(index, cx);
+                                }))
+                                .child(icon("x", 11.0, ink_muted())),
+                        )
+                }))
+                .child(
+                    div()
+                        .id("glass-workspace-add-folder")
+                        .h(px(30.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .rounded(px(9.0))
+                        .border_1()
+                        .border_color(panel_border_soft())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(hover_wash()))
+                        .active(|style| style.bg(press_wash()))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.add_workspace_folder(cx);
+                        }))
+                        .child(icon("plus", 11.0, ink_soft()))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ink_soft())
+                                .child("Add folder…"),
+                        ),
+                ),
+        )
+}
+
+fn workspace_color_block(form: &WorkspaceForm, cx: &mut Context<GlassPreview>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            div()
+                .px(px(2.0))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink_muted())
+                .child("WORKSPACE COLOR"),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(6.0))
+                .children(WORKSPACE_COLORS.iter().enumerate().map(|(index, hex)| {
+                    let selected = form.color == index;
+                    div()
+                        .id(("glass-workspace-color", index))
+                        .size(px(26.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if selected { ink() } else { rgba(0x00000000) })
+                        .cursor_pointer()
+                        .hover(|style| style.bg(hover_wash()))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.set_workspace_color(index, cx);
+                        }))
+                        .child(div().size(px(18.0)).rounded_full().bg(rgb(*hex)))
+                })),
+        )
+}
+
+fn workspace_index_row(form: &WorkspaceForm, cx: &mut Context<GlassPreview>) -> Div {
+    let on = form.index_enabled;
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ink_soft())
+                        .child("Workspace index"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .text_color(ink_muted())
+                        .child(
+                            "Scan the source folders so the file surfaces see the project's files.",
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id("glass-workspace-index-toggle")
+                .w(px(36.0))
+                .h(px(20.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .px(px(3.0))
+                .rounded_full()
+                .cursor_pointer()
+                .when(on, |this| this.bg(brand()).justify_end())
+                .when(!on, |this| this.bg(tint(0x1A)).justify_start())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.toggle_workspace_index(cx);
+                }))
+                .child(div().size(px(14.0)).rounded_full().bg(if on {
+                    brand_ink()
+                } else {
+                    ink_muted()
+                })),
         )
 }
 
@@ -12019,6 +12900,19 @@ mod tests {
         assert!(chats_in_context(&chats, Some("ws-gone")).is_empty());
         assert!(chat_in_context(&chats[0], None));
         assert!(!chat_in_context(&chats[0], Some("ws-1")));
+    }
+
+    #[test]
+    fn workspace_form_validation_matches_the_model() {
+        let mut form = WorkspaceForm::new();
+        assert!(form.index_enabled, "new workspaces index by default");
+        assert!(!workspace_form_valid(&form), "no name and no folders yet");
+        form.name = "Project".to_string();
+        assert!(!workspace_form_valid(&form), "a folder is still required");
+        form.folders.push(PathBuf::from("/tmp/project"));
+        assert!(workspace_form_valid(&form));
+        form.name = "   ".to_string();
+        assert!(!workspace_form_valid(&form), "a blank name fails closed");
     }
 
     #[test]
