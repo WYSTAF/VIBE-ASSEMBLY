@@ -1297,6 +1297,85 @@ const CHANGE_FILES: &[ChangeFile] = &[
     },
 ];
 
+/// Excerpt cap for a workspace file in the editor: the pane is a
+/// read-only preview, and the card footer reports the true totals.
+const EDITOR_EXCERPT_LINES: usize = 60;
+
+/// Outline cap, matching the excerpt: deeper files keep their first
+/// blocks, and the footer count stays honest about the total.
+const EDITOR_OUTLINE_BLOCKS: usize = 60;
+
+/// A real file opened from the active workspace's index: read from disk
+/// once at open time and segmented with the harness's block hasher, so
+/// the outline shows the same FNV-1a block hashes the workbench and the
+/// repo map use. A file that vanished since the scan opens as an honest
+/// error view instead of stale content or a panic.
+#[derive(Clone)]
+struct WorkspaceFileView {
+    path: PathBuf,
+    title: String,
+    /// Excerpt lines for the editor body.
+    lines: Vec<String>,
+    total_lines: usize,
+    /// (signature, short hash, line range) per block, for the outline.
+    blocks: Vec<(String, String, String)>,
+    total_blocks: usize,
+    /// Why the file could not be read, when it could not.
+    error: Option<String>,
+}
+
+fn load_workspace_file(path: &Path) -> WorkspaceFileView {
+    let mut view = WorkspaceFileView {
+        path: path.to_path_buf(),
+        title: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+        lines: Vec::new(),
+        total_lines: 0,
+        blocks: Vec::new(),
+        total_blocks: 0,
+        error: None,
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        view.error = Some(
+            "This file could not be read — it may have moved or been deleted since the workspace was indexed."
+                .to_string(),
+        );
+        return view;
+    };
+    let content = String::from_utf8_lossy(&bytes).into_owned();
+    let all_lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let blocks = va_harness::patcher::segment_blocks(&content);
+    view.total_lines = all_lines.len();
+    view.lines = all_lines.into_iter().take(EDITOR_EXCERPT_LINES).collect();
+    view.total_blocks = blocks.len();
+    view.blocks = blocks
+        .into_iter()
+        .take(EDITOR_OUTLINE_BLOCKS)
+        .map(|block| {
+            let signature = if block.signature.trim().is_empty() {
+                "·".to_string()
+            } else {
+                block.signature.clone()
+            };
+            (
+                signature,
+                va_harness::patcher::short_hash(block.hash),
+                format!("{}–{}", block.start_line, block.end_line),
+            )
+        })
+        .collect();
+    view
+}
+
+/// Whether every folder of a workspace is gone from disk: the index
+/// then holds nothing because there is nothing to scan, and the rail
+/// chip says so instead of reporting a bare zero.
+fn index_folders_missing(folders: &[PathBuf]) -> bool {
+    !folders.is_empty() && folders.iter().all(|folder| !folder.exists())
+}
+
 // Each chat owns the files it produced; the drawer shows that chat's slice
 // instead of the workbench run's list.
 fn changes_for(count: usize) -> &'static [ChangeFile] {
@@ -1552,6 +1631,125 @@ fn search_results(
             _ => true,
         })
         .collect()
+}
+
+/// What activating a search hit does: a built-in entry's action, or
+/// opening a real file from the active workspace's index.
+#[derive(Clone)]
+enum SearchHitAction {
+    Static(SearchAction),
+    WorkspaceFile(PathBuf),
+}
+
+/// One row of the command sheet, owned so workspace files — whose titles
+/// and paths live in state, not in a static table — render through the
+/// same row as the built-in entries.
+struct SearchHit {
+    id: String,
+    icon: &'static str,
+    title: String,
+    meta: String,
+    action: SearchHitAction,
+}
+
+impl SearchHit {
+    fn rank(&self) -> u8 {
+        match &self.action {
+            SearchHitAction::Static(action) => action.rank(),
+            SearchHitAction::WorkspaceFile(_) => 1,
+        }
+    }
+
+    fn from_entry(entry: &SearchEntry) -> Self {
+        Self {
+            id: entry.id.to_string(),
+            icon: entry.icon,
+            title: entry.title.to_string(),
+            meta: entry.meta.to_string(),
+            action: SearchHitAction::Static(entry.action),
+        }
+    }
+}
+
+/// The command sheet's rows. Without an active workspace this is exactly
+/// the built-in table's results. With one, the table's fixture files are
+/// replaced by the workspace index's real files: the sheet searches the
+/// project the user is actually in, not the launch checkout.
+fn search_hits(
+    query: &str,
+    chat_files: usize,
+    workspace_files: Option<&[PathBuf]>,
+) -> Vec<SearchHit> {
+    let mut hits: Vec<SearchHit> = search_results(SEARCH_ENTRIES, query, chat_files)
+        .into_iter()
+        .filter(|entry| {
+            !(workspace_files.is_some() && matches!(entry.action, SearchAction::File(_)))
+        })
+        .map(SearchHit::from_entry)
+        .collect();
+    if let Some(files) = workspace_files {
+        hits.extend(workspace_file_hits(files, query));
+        // Stable sort: built-in rows keep their relative order and the
+        // workspace files slot into the file group (rank 1).
+        hits.sort_by_key(SearchHit::rank);
+    }
+    hits
+}
+
+/// File hits from the workspace index, matched with the same
+/// every-token rule the built-in entries use.
+fn workspace_file_hits(files: &[PathBuf], query: &str) -> Vec<SearchHit> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|token| token.to_lowercase())
+        .collect();
+    files
+        .iter()
+        .filter_map(|path| {
+            let title = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let meta = workspace_file_meta(path);
+            if !tokens.is_empty() {
+                let haystack = format!("{title} {meta}").to_lowercase();
+                if !tokens.iter().all(|token| haystack.contains(token)) {
+                    return None;
+                }
+            }
+            Some(SearchHit {
+                id: format!("glass-search-ws-{}", path.display()),
+                icon: "file-code",
+                title,
+                meta,
+                action: SearchHitAction::WorkspaceFile(path.clone()),
+            })
+        })
+        .collect()
+}
+
+/// "File · <folder>" for a workspace file row: the last two components
+/// of the parent path, so same-named files in sibling folders stay
+/// distinguishable without printing a whole absolute path.
+fn workspace_file_meta(path: &Path) -> String {
+    let folder = path
+        .parent()
+        .map(|parent| {
+            let mut parts: Vec<String> = parent
+                .components()
+                .rev()
+                .take(2)
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            parts.reverse();
+            parts.join("/")
+        })
+        .unwrap_or_default();
+    if folder.is_empty() {
+        "File · workspace".to_string()
+    } else {
+        format!("File · {folder}")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3448,6 +3646,14 @@ pub struct GlassPreview {
     /// File paths from the active workspace's index scan; empty while
     /// indexing is off or no workspace is active.
     workspace_files: Vec<PathBuf>,
+    /// The workspace file open in the editor drawer, if any. Cleared on
+    /// every context switch, so the editor never shows a file from a
+    /// workspace the user has left.
+    editor_workspace: Option<WorkspaceFileView>,
+    /// True when the active workspace's folders are all gone from disk:
+    /// the index is empty because there is nothing left to scan, and
+    /// the rail chip says so instead of reporting zero files.
+    workspace_index_missing: bool,
     repo: RepoSnapshot,
     live: Option<WorkbenchState>,
     web_search: bool,
@@ -3580,6 +3786,8 @@ impl GlassPreview {
             dissolve_gen: 0,
             repo_start,
             workspace_files: Vec::new(),
+            editor_workspace: None,
+            workspace_index_missing: false,
             repo: RepoSnapshot::default(),
             live,
             web_search: false,
@@ -3970,10 +4178,10 @@ impl GlassPreview {
             cx.notify();
             return;
         }
-        let results = search_results(
-            SEARCH_ENTRIES,
+        let results = search_hits(
             &self.search_query,
             self.active_thread().files,
+            self.search_workspace_files(),
         );
         let shown = results.len().min(SEARCH_LIMIT);
         match event.keystroke.key.as_str() {
@@ -3995,8 +4203,8 @@ impl GlassPreview {
                 }
             }
             "enter" => {
-                if let Some(entry) = results.get(self.search_index.min(shown.saturating_sub(1))) {
-                    self.run_search(entry.action, window, cx);
+                if let Some(hit) = results.get(self.search_index.min(shown.saturating_sub(1))) {
+                    self.run_search_hit(hit.action.clone(), window, cx);
                     return;
                 }
             }
@@ -4035,6 +4243,23 @@ impl GlassPreview {
                 return;
             }
             self.send_draft(window, cx);
+        }
+    }
+
+    fn run_search_hit(
+        &mut self,
+        action: SearchHitAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SearchHitAction::Static(action) => self.run_search(action, window, cx),
+            SearchHitAction::WorkspaceFile(path) => {
+                self.close_search(window);
+                self.open_workspace_file(&path);
+                self.reveal_section(DrawerSection::Editor, true, cx);
+                cx.notify();
+            }
         }
     }
 
@@ -4923,6 +5148,10 @@ impl GlassPreview {
         self.persist_workspaces();
         self.retarget_repo(cx);
         self.refresh_workspace_index(cx);
+        // The editor belongs to the context: a file opened under the
+        // previous workspace (or quick tasks) never leaks into the new
+        // one's drawer.
+        self.editor_workspace = None;
         self.settle_context_chat();
     }
 
@@ -4942,6 +5171,7 @@ impl GlassPreview {
             self.active_workspace = None;
             self.retarget_repo(cx);
             self.refresh_workspace_index(cx);
+            self.editor_workspace = None;
         }
         self.persist_workspaces();
         self.settle_context_chat();
@@ -4995,6 +5225,13 @@ impl GlassPreview {
     /// Run the active workspace's index scan off the UI thread. With
     /// indexing off (or no workspace active) no file list is held.
     fn refresh_workspace_index(&mut self, cx: &mut Context<Self>) {
+        // The missing-folder verdict covers the workspace's folders as
+        // configured, whether or not indexing is on: a workspace whose
+        // folders were deleted from disk gets an honest rail note.
+        self.workspace_index_missing = self
+            .active_workspace_ref()
+            .map(|workspace| index_folders_missing(&workspace.folders))
+            .unwrap_or(false);
         let folders = match self.active_workspace_ref() {
             Some(workspace) if workspace.index_enabled => workspace.folders.clone(),
             _ => {
@@ -5014,6 +5251,22 @@ impl GlassPreview {
             .ok();
         })
         .detach();
+    }
+
+    /// Open a workspace-index file in the editor drawer. The real file
+    /// is read from disk now, so what renders is what is on disk —
+    /// including the honest error view when it has vanished.
+    fn open_workspace_file(&mut self, path: &Path) {
+        self.editor_workspace = Some(load_workspace_file(path));
+    }
+
+    /// The file list the command sheet searches: the active workspace's
+    /// index, or `None` in quick tasks, where the sheet keeps its
+    /// built-in results.
+    fn search_workspace_files(&self) -> Option<&[PathBuf]> {
+        self.active_workspace
+            .as_ref()
+            .map(|_| self.workspace_files.as_slice())
     }
 
     fn push_repo(&mut self, cx: &mut Context<Self>) {
@@ -5280,6 +5533,13 @@ impl Render for GlassPreview {
         let workspaces = self.workspaces.clone();
         let active_workspace = self.active_workspace.clone();
         let indexed_files = self.workspace_files.len();
+        let editor_workspace = self.editor_workspace.clone();
+        let workspace_tabs = if active_workspace.is_some() {
+            self.workspace_files.clone()
+        } else {
+            Vec::new()
+        };
+        let workspace_index_missing = self.workspace_index_missing;
         let quick_count = chats
             .iter()
             .filter(|chat| chat.workspace_id.is_none())
@@ -5410,6 +5670,7 @@ impl Render for GlassPreview {
                                 active_workspace.as_deref(),
                                 quick_count,
                                 indexed_files,
+                                workspace_index_missing,
                                 cx,
                             ))
                             .child(
@@ -5481,6 +5742,8 @@ impl Render for GlassPreview {
                             context_used,
                             compacted,
                             editor_file,
+                            editor_workspace,
+                            workspace_tabs,
                             selected_change,
                             all_runs,
                             active_chat,
@@ -5510,6 +5773,7 @@ impl Render for GlassPreview {
                             focus: search_focus,
                             entity,
                             files: chat.files,
+                            workspace_files: self.search_workspace_files().map(<[PathBuf]>::to_vec),
                         },
                         cx,
                     ))
@@ -5700,6 +5964,9 @@ struct SearchState {
     focus: FocusHandle,
     entity: Entity<GlassPreview>,
     files: usize,
+    /// The active workspace's index, when a workspace is active: the
+    /// sheet's file results come from it instead of the built-in table.
+    workspace_files: Option<Vec<PathBuf>>,
 }
 
 fn input_bridge(entity: Entity<GlassPreview>, focus: FocusHandle) -> impl IntoElement {
@@ -5799,8 +6066,9 @@ fn search_overlay(state: SearchState, cx: &mut Context<GlassPreview>) -> impl In
         focus,
         entity,
         files,
+        workspace_files,
     } = state;
-    let results = search_results(SEARCH_ENTRIES, &query, files);
+    let results = search_hits(&query, files, workspace_files.as_deref());
     let total = results.len();
     let shown = total.min(SEARCH_LIMIT);
     let selected = if shown == 0 { 0 } else { index.min(shown - 1) };
@@ -6006,15 +6274,15 @@ fn search_empty(query: &str) -> Div {
 }
 
 fn search_result(
-    entry: &'static SearchEntry,
+    entry: &SearchHit,
     query: &str,
     active: bool,
     index: usize,
     cx: &mut Context<GlassPreview>,
 ) -> Stateful<Div> {
-    let action = entry.action;
+    let action = entry.action.clone();
     div()
-        .id(entry.id)
+        .id(SharedString::from(entry.id.clone()))
         .flex()
         .items_center()
         .gap(px(10.0))
@@ -6042,7 +6310,7 @@ fn search_result(
         }))
         .on_click(cx.listener(move |this, _event, window, cx| {
             cx.stop_propagation();
-            this.run_search(action, window, cx);
+            this.run_search_hit(action.clone(), window, cx);
         }))
         .child(
             div()
@@ -6059,18 +6327,18 @@ fn search_result(
                     if active { brand() } else { ink_muted() },
                 )),
         )
-        .child(search_title(entry.title, query, active))
+        .child(search_title(&entry.title, query, active))
         .child(
             div()
                 .flex_shrink_0()
                 .text_size(px(10.5))
                 .text_color(ink_muted())
-                .child(entry.meta),
+                .child(entry.meta.clone()),
         )
         .when(active, |this| this.child(keycap("↵")))
 }
 
-fn search_title(title: &'static str, query: &str, active: bool) -> Div {
+fn search_title(title: &str, query: &str, active: bool) -> Div {
     let mut ranges: Vec<Range<usize>> = Vec::new();
     if title.is_ascii() {
         let lowered = title.to_lowercase();
@@ -6110,7 +6378,7 @@ fn search_title(title: &'static str, query: &str, active: bool) -> Div {
         .truncate()
         .text_size(px(12.5))
         .text_color(if active { ink() } else { ink_soft() })
-        .child(StyledText::new(title).with_highlights(highlights))
+        .child(StyledText::new(title.to_string()).with_highlights(highlights))
 }
 
 fn account_avatar() -> Div {
@@ -6140,6 +6408,7 @@ fn rail(
     active_workspace: Option<&str>,
     quick_count: usize,
     indexed_files: usize,
+    index_missing: bool,
     cx: &mut Context<GlassPreview>,
 ) -> Div {
     let active_ref = workspaces
@@ -6262,7 +6531,7 @@ fn rail(
             ),
         )
         .child(div().flex_1())
-        .child(project_chip(active_ref, indexed_files))
+        .child(project_chip(active_ref, indexed_files, index_missing))
 }
 
 /// One workspace in the rail: a folder tile tinted with the workspace's
@@ -6533,7 +6802,11 @@ fn chat_row(chat: &ChatThread, active: bool, cx: &mut Context<GlassPreview>) -> 
 /// The rail's footer chip: with a workspace active it names the
 /// workspace and reports its index; with none it keeps the launch
 /// checkout's standing label.
-fn project_chip(workspace: Option<&Workspace>, indexed_files: usize) -> Stateful<Div> {
+fn project_chip(
+    workspace: Option<&Workspace>,
+    indexed_files: usize,
+    index_missing: bool,
+) -> Stateful<Div> {
     let (title, meta, tile_bg, tile_color) = match workspace {
         Some(workspace) => {
             let hex = workspace_hex(workspace.color);
@@ -6543,7 +6816,9 @@ fn project_chip(workspace: Option<&Workspace>, indexed_files: usize) -> Stateful
                 .and_then(|folder| folder.file_name())
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let meta = if workspace.index_enabled {
+            let meta = if index_missing {
+                format!("{folder} · folder missing on disk")
+            } else if workspace.index_enabled {
                 format!("{folder} · {indexed_files} files indexed")
             } else {
                 format!("{folder} · index off")
@@ -10542,6 +10817,262 @@ fn editor_card(file: EditorFile, cx: &mut Context<GlassPreview>) -> Div {
         )
 }
 
+/// How many workspace files get a tab in the editor card: the strip is
+/// a quick switcher, not the index browser — search covers the rest.
+const EDITOR_TAB_LIMIT: usize = 6;
+
+/// The editor card for a real workspace file: same chrome as the
+/// fixture card, but the tabs are the workspace's indexed files, the
+/// body is the file's own text, and the footer reports true totals.
+fn workspace_editor_card(
+    view: &WorkspaceFileView,
+    tabs: &[PathBuf],
+    cx: &mut Context<GlassPreview>,
+) -> Div {
+    let tab_strip: Vec<AnyElement> = tabs
+        .iter()
+        .take(EDITOR_TAB_LIMIT)
+        .enumerate()
+        .map(|(index, path)| {
+            workspace_editor_tab(path, index, path == &view.path, cx).into_any_element()
+        })
+        .collect();
+    let footer = match &view.error {
+        Some(_) => view.title.clone(),
+        None => format!(
+            "Read-only excerpt · {} lines · {} blocks",
+            view.total_lines, view.total_blocks
+        ),
+    };
+    div()
+        .flex_shrink_0()
+        .rounded(px(14.0))
+        .bg(card_fill())
+        .border_1()
+        .border_color(panel_border_soft())
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(34.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .px(px(6.0))
+                .pr(px(DRAWER_CARD_RIGHT))
+                .border_b_1()
+                .border_color(panel_border_soft())
+                .children(tab_strip)
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .pr(px(6.0))
+                        .font_family(theme::code_font())
+                        .text_size(px(10.0))
+                        .text_color(ink_muted())
+                        .child("Workspace file"),
+                ),
+        )
+        .child(workspace_editor_body(view))
+        .child(
+            div()
+                .h(px(28.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .border_t_1()
+                .border_color(panel_border_soft())
+                .child(icon("file-code", 11.0, ink_muted()))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(ink_muted())
+                        .child(footer),
+                ),
+        )
+}
+
+fn workspace_editor_tab(
+    path: &Path,
+    index: usize,
+    active: bool,
+    cx: &mut Context<GlassPreview>,
+) -> Stateful<Div> {
+    let owned = path.to_path_buf();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    div()
+        .id(("glass-editor-ws-tab", index))
+        .h(px(26.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .when(active, |this| this.bg(tint(0x10)))
+        .when(!active, |this| this.hover(|style| style.bg(hover_wash())))
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.open_workspace_file(&owned);
+            cx.notify();
+        }))
+        .child(icon(
+            "file-code",
+            11.0,
+            if active { brand() } else { ink_muted() },
+        ))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(if active { ink() } else { ink_muted() })
+                .child(name),
+        )
+}
+
+fn workspace_editor_body(view: &WorkspaceFileView) -> Div {
+    let body = div()
+        .p(px(10.0))
+        .pr(px(DRAWER_CARD_RIGHT))
+        .flex()
+        .flex_col();
+    match &view.error {
+        Some(error) => body.child(
+            div()
+                .px(px(2.0))
+                .py(px(6.0))
+                .text_size(px(11.5))
+                .text_color(ink_muted())
+                .child(error.clone()),
+        ),
+        None => {
+            let lines: Vec<AnyElement> = view
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(index, line)| plain_code_line(index + 1, line).into_any_element())
+                .collect();
+            body.children(lines)
+        }
+    }
+}
+
+/// One unhighlighted code line for a real file, in the fixture lines'
+/// layout. Plain text keeps the preview honest: no invented syntax
+/// colours for a file the surface did not parse.
+fn plain_code_line(no: usize, text: &str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(17.0))
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_shrink_0()
+                .mr(px(8.0))
+                .font_family(theme::code_font())
+                .text_size(px(9.5))
+                .text_color(ink_muted())
+                .child(no.to_string()),
+        )
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .overflow_hidden()
+                .font_family(theme::code_font())
+                .text_size(px(10.5))
+                .text_color(ink_soft())
+                .child(text.to_string()),
+        )
+}
+
+/// The outline card for a workspace file: one row per block the
+/// harness hasher segmented, with the same short hash the repo map
+/// shows — the block identity the rest of the app addresses edits by.
+fn workspace_outline_card(view: &WorkspaceFileView) -> Div {
+    let rows: Vec<AnyElement> = view
+        .blocks
+        .iter()
+        .map(|(signature, hash, range)| {
+            outline_row_owned("block", signature, &format!("{hash} · {range}")).into_any_element()
+        })
+        .collect();
+    panel_card()
+        .flex_shrink_0()
+        .p(px(12.0))
+        .pr(px(DRAWER_CARD_RIGHT))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .pb(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink())
+                        .child("Outline"),
+                )
+                .child(div().flex_1())
+                .child(soft_chip(view.title.clone())),
+        )
+        .when(view.blocks.is_empty() && view.error.is_none(), |this| {
+            this.child(
+                div()
+                    .px(px(4.0))
+                    .text_size(px(11.5))
+                    .text_color(ink_muted())
+                    .child("No blocks in this file."),
+            )
+        })
+        .children(rows)
+}
+
+/// `outline_row` with owned text, for rows built from disk data.
+fn outline_row_owned(kind: &str, name: &str, meta: &str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .h(px(24.0))
+        .flex_grow()
+        .px(px(4.0))
+        .child(
+            div()
+                .w(px(30.0))
+                .flex_shrink_0()
+                .font_family(theme::code_font())
+                .text_size(px(9.5))
+                .text_color(ink_muted())
+                .child(kind.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(ink_soft())
+                .child(name.to_string()),
+        )
+        .child(
+            div()
+                .font_family(theme::code_font())
+                .text_size(px(10.5))
+                .text_color(ink_muted())
+                .child(meta.to_string()),
+        )
+}
+
 fn editor_body(file: EditorFile) -> Div {
     // The nav capsule floats over the drawer, so code lines have to stop at
     // the same gutter the other cards use instead of sliding under it.
@@ -11484,6 +12015,12 @@ struct EdgeState {
     context_used: f32,
     compacted: bool,
     editor_file: EditorFile,
+    /// The workspace file open in the editor, when one is: the Editor
+    /// section renders it instead of the fixture files.
+    editor_workspace: Option<WorkspaceFileView>,
+    /// The active workspace's indexed files, for the editor tab strip;
+    /// empty in quick tasks.
+    workspace_tabs: Vec<PathBuf>,
     selected_change: &'static str,
     all_runs: bool,
     active_chat: u64,
@@ -11717,12 +12254,22 @@ fn section_body(state: EdgeState, repo: &RepoSnapshot, cx: &mut Context<GlassPre
                     .child(review_button(cx))
                     .child(undo_button(cx)),
             ),
-        DrawerSection::Editor => div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(editor_card(state.editor_file, cx))
-            .child(outline_card(state.editor_file).flex_grow()),
+        DrawerSection::Editor => match &state.editor_workspace {
+            // A workspace file is open: the drawer shows the real file
+            // from disk, not the fixture editor.
+            Some(view) => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(workspace_editor_card(view, &state.workspace_tabs, cx))
+                .child(workspace_outline_card(view).flex_grow()),
+            None => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(editor_card(state.editor_file, cx))
+                .child(outline_card(state.editor_file).flex_grow()),
+        },
         DrawerSection::History => div()
             .flex()
             .flex_col()
@@ -13750,6 +14297,113 @@ mod tests {
         assert_eq!(names, vec!["README.md", "src/lib.rs", "src/main.rs"]);
         // A missing folder scans as empty, never an error.
         assert!(scan_workspace_files(&[root.join("gone")]).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_files_replace_fixture_files_in_search() {
+        let files = vec![
+            PathBuf::from("/proj/src/alpha.rs"),
+            PathBuf::from("/proj/docs/beta.md"),
+        ];
+        let hits = search_hits("alpha", 0, Some(&files));
+        assert!(
+            hits.iter().any(|hit| {
+                hit.title == "alpha.rs" && matches!(hit.action, SearchHitAction::WorkspaceFile(_))
+            }),
+            "the workspace's own file is a search result"
+        );
+        // While a workspace is active the fixture files are gone: the
+        // sheet searches the workspace, not the launch checkout.
+        assert!(
+            !hits
+                .iter()
+                .any(|hit| matches!(hit.action, SearchHitAction::Static(SearchAction::File(_)))),
+            "no fixture file survives into a workspace search"
+        );
+        let theme = search_hits("theme", 0, Some(&files));
+        assert!(
+            !theme.iter().any(|hit| hit.title == "theme.rs"),
+            "the fixture theme.rs must not appear under a workspace"
+        );
+    }
+
+    #[test]
+    fn search_without_workspace_keeps_the_builtin_files() {
+        let hits = search_hits("theme", 0, None);
+        assert!(hits.iter().any(|hit| {
+            hit.title == "theme.rs"
+                && matches!(
+                    hit.action,
+                    SearchHitAction::Static(SearchAction::File(EditorFile::Theme))
+                )
+        }));
+    }
+
+    #[test]
+    fn switching_workspace_swaps_the_search_file_set() {
+        let a = vec![PathBuf::from("/proj-a/alpha.rs")];
+        let b = vec![PathBuf::from("/proj-b/omega.rs")];
+        let hits_a = search_hits("alpha", 0, Some(&a));
+        assert!(hits_a.iter().any(|hit| hit.title == "alpha.rs"));
+        assert!(!hits_a.iter().any(|hit| hit.title == "omega.rs"));
+        let hits_b = search_hits("omega", 0, Some(&b));
+        assert!(hits_b.iter().any(|hit| hit.title == "omega.rs"));
+        assert!(!hits_b.iter().any(|hit| hit.title == "alpha.rs"));
+        // Back to quick tasks, the built-in results return untouched.
+        let quick = search_hits("widgets", 0, None);
+        assert!(quick.iter().any(|hit| hit.title == "widgets.rs"));
+    }
+
+    #[test]
+    fn missing_workspace_folder_degrades_without_panicking() {
+        let gone = PathBuf::from("/definitely/not/here/va-gone");
+        assert!(index_folders_missing(std::slice::from_ref(&gone)));
+        assert!(!index_folders_missing(&[
+            gone.clone(),
+            std::env::temp_dir()
+        ]));
+        assert!(!index_folders_missing(&[]));
+        // An index scanned from a missing folder is empty, and the
+        // sheet built on it simply has no file rows.
+        let files = scan_workspace_files(std::slice::from_ref(&gone));
+        assert!(files.is_empty());
+        assert!(workspace_file_hits(&files, "anything").is_empty());
+        // A file deleted after indexing opens as an error view.
+        let view = load_workspace_file(&gone.join("ghost.rs"));
+        assert!(view.error.is_some());
+        assert!(view.blocks.is_empty());
+        assert_eq!(view.total_lines, 0);
+    }
+
+    #[test]
+    fn opened_workspace_file_carries_real_block_hashes() {
+        let root = std::env::temp_dir().join(format!("va-editor-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let path = root.join("sample.rs");
+        let content = "pub fn alpha() {\n    1\n}\n\npub fn beta() {\n    2\n}\n";
+        std::fs::write(&path, content).expect("write");
+
+        let view = load_workspace_file(&path);
+        assert!(view.error.is_none());
+        assert_eq!(view.title, "sample.rs");
+        assert_eq!(view.total_lines, 7);
+        assert!(view.lines.iter().any(|line| line.contains("fn alpha")));
+
+        // The outline's hashes are the harness hasher's own, formatted
+        // the way the repo map formats them — not a second scheme.
+        let expected = va_harness::patcher::segment_blocks(content);
+        assert_eq!(view.total_blocks, expected.len());
+        assert!(!expected.is_empty());
+        assert_eq!(
+            view.blocks[0].1,
+            va_harness::patcher::short_hash(expected[0].hash)
+        );
+        assert_eq!(
+            view.blocks[0].2,
+            format!("{}–{}", expected[0].start_line, expected[0].end_line)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
