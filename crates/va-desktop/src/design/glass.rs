@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{
@@ -26,7 +26,6 @@ use gpui::{
 use va_core::local_node::LocalNodeStatus;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::router_client::GatewayModel;
-use va_core::state::Workspace;
 
 use crate::branding;
 use crate::design::icon::{icon, icon_wide};
@@ -1435,6 +1434,9 @@ struct ChatThread {
     files: usize,
     group: ChatGroup,
     kind: ChatKind,
+    /// The workspace this chat belongs to; `None` is a quick task — a
+    /// chat started with no project and no setup.
+    workspace_id: Option<String>,
 }
 
 /// Load the real workspace backend when the launch directory is a Vibe
@@ -1445,7 +1447,7 @@ fn load_live(mode: ExecutionMode) -> Option<WorkbenchState> {
         return None;
     }
     Some(WorkbenchState::new(
-        Workspace::load(&root),
+        va_core::state::Workspace::load(&root),
         None,
         mode,
         LanguageLens::Auto,
@@ -1482,6 +1484,7 @@ fn initial_chats(live: &Option<WorkbenchState>) -> Vec<ChatThread> {
                         prompt: text.clone(),
                         reply,
                     },
+                    workspace_id: None,
                 });
             }
         }
@@ -1494,6 +1497,7 @@ fn initial_chats(live: &Option<WorkbenchState>) -> Vec<ChatThread> {
             files: 0,
             group: ChatGroup::Today,
             kind: ChatKind::New,
+            workspace_id: None,
         });
     }
     chats
@@ -2553,6 +2557,37 @@ impl<'a> JsonCursor<'a> {
         Some(ch)
     }
 
+    fn number(&mut self) -> Option<i64> {
+        self.skip_ws();
+        let start = self.pos;
+        if self.text.as_bytes().get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        let digits = self.pos;
+        while let Some(byte) = self.text.as_bytes().get(self.pos) {
+            if byte.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == digits {
+            self.pos = start;
+            return None;
+        }
+        self.text[start..self.pos].parse().ok()
+    }
+
+    fn boolean(&mut self) -> Option<bool> {
+        if self.literal("true").is_some() {
+            Some(true)
+        } else if self.literal("false").is_some() {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     fn string(&mut self) -> Option<String> {
         if !self.eat(b'"') {
             return None;
@@ -2693,6 +2728,296 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
         // the (meaningless) icon link.
         preset: preset.filter(|id| preset_by_id(id).is_some()),
     })
+}
+
+// ---------------------------------------------------------------- workspaces
+//
+// A workspace is a named project container — what you create to start a
+// real project. It binds one or more source folders and carries a colour
+// identity and an index preference. Chats created while a workspace is
+// active belong to it; chats with no workspace are quick tasks, the
+// no-setup path. Workspaces persist as ONE JSON blob under a single
+// preferences key with the same hand-rolled, fail-closed codec as custom
+// providers: a malformed blob reads as "no workspaces" rather than
+// half-trusting hand-edited JSON.
+
+const WORKSPACES_KEY: &str = "workspaces.v1";
+
+/// The fixed identity palette. A workspace stores an index into it, so
+/// the preferences file never carries raw colour values, and a
+/// hand-edited index can only ever clamp — never break rendering.
+const WORKSPACE_COLORS: [u32; 8] = [
+    0xFDCC02, 0x4ADE80, 0x60A5FA, 0xFB923C, 0xF472B6, 0xA78BFA, 0x2DD4BF, 0xFB7185,
+];
+
+fn workspace_color(index: usize) -> Rgba {
+    rgb(WORKSPACE_COLORS[index % WORKSPACE_COLORS.len()])
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Workspace {
+    id: String,
+    name: String,
+    folders: Vec<PathBuf>,
+    /// Index into `WORKSPACE_COLORS`; clamped by `build_workspace`.
+    color: usize,
+    index_enabled: bool,
+}
+
+/// Ids only need to be unique within one preferences file: wall-clock
+/// millis plus a process counter is plenty, and stays dependency-free.
+fn new_workspace_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    format!("ws-{millis:x}-{seq}")
+}
+
+/// Fail-closed workspace validation, shared by the create form and the
+/// preferences parser: a trimmed non-empty name, at least one source
+/// folder, and a colour index clamped into the palette.
+fn build_workspace(
+    id: String,
+    name: &str,
+    folders: Vec<PathBuf>,
+    color: usize,
+    index_enabled: bool,
+) -> Result<Workspace, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("Workspace name is required.".to_string());
+    }
+    if folders.is_empty() {
+        return Err("Add at least one source folder.".to_string());
+    }
+    Ok(Workspace {
+        id,
+        name,
+        folders,
+        color: color.min(WORKSPACE_COLORS.len() - 1),
+        index_enabled,
+    })
+}
+
+fn stored_workspaces() -> (Vec<Workspace>, Option<String>) {
+    let Some(path) = preferences_path() else {
+        return (Vec::new(), None);
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (Vec::new(), None);
+    };
+    raw.lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == WORKSPACES_KEY).then(|| parse_workspaces(value))
+        })
+        .unwrap_or_default()
+}
+
+fn store_workspaces(workspaces: &[Workspace], active: Option<&str>) {
+    write_preference(WORKSPACES_KEY, &workspaces_to_json(workspaces, active));
+}
+
+fn workspaces_to_json(workspaces: &[Workspace], active: Option<&str>) -> String {
+    let mut out = String::from("{");
+    if let Some(active) = active {
+        out.push_str(&format!("\"active\":\"{}\",", json_escape(active)));
+    }
+    out.push_str("\"workspaces\":[");
+    for (index, workspace) in workspaces.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let folders = workspace
+            .folders
+            .iter()
+            .map(|folder| format!("\"{}\"", json_escape(&folder.to_string_lossy())))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&format!(
+            "{{\"id\":\"{}\",\"name\":\"{}\",\"folders\":[{folders}],\"color\":{},\"index\":{}}}",
+            json_escape(&workspace.id),
+            json_escape(&workspace.name),
+            workspace.color,
+            workspace.index_enabled,
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
+fn parse_workspaces(raw: &str) -> (Vec<Workspace>, Option<String>) {
+    parse_workspaces_inner(raw).unwrap_or_default()
+}
+
+fn parse_workspaces_inner(raw: &str) -> Option<(Vec<Workspace>, Option<String>)> {
+    let mut cursor = JsonCursor::new(raw.trim());
+    let mut workspaces = Vec::new();
+    let mut active = None;
+    if !cursor.eat(b'{') {
+        return None;
+    }
+    if !cursor.eat(b'}') {
+        loop {
+            let key = cursor.string()?;
+            if !cursor.eat(b':') {
+                return None;
+            }
+            match key.as_str() {
+                "active" => {
+                    if cursor.peek() == Some(b'n') {
+                        cursor.literal("null")?;
+                    } else {
+                        active = Some(cursor.string()?);
+                    }
+                }
+                "workspaces" => {
+                    if !cursor.eat(b'[') {
+                        return None;
+                    }
+                    if !cursor.eat(b']') {
+                        loop {
+                            workspaces.push(parse_workspace(&mut cursor)?);
+                            if cursor.eat(b',') {
+                                continue;
+                            }
+                            if cursor.eat(b']') {
+                                break;
+                            }
+                            return None;
+                        }
+                    }
+                }
+                // Unknown fields are skipped only when they hold a string;
+                // any other shape fails closed, like the provider codec.
+                _ => {
+                    cursor.string()?;
+                }
+            }
+            if cursor.eat(b',') {
+                continue;
+            }
+            if cursor.eat(b'}') {
+                break;
+            }
+            return None;
+        }
+    }
+    // An active id that names no stored workspace resolves to none.
+    let active = active.filter(|id| workspaces.iter().any(|workspace| &workspace.id == id));
+    Some((workspaces, active))
+}
+
+fn parse_workspace(cursor: &mut JsonCursor) -> Option<Workspace> {
+    if !cursor.eat(b'{') {
+        return None;
+    }
+    let mut id = None;
+    let mut name = None;
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let mut color = 0usize;
+    let mut index_enabled = false;
+    if !cursor.eat(b'}') {
+        loop {
+            let key = cursor.string()?;
+            if !cursor.eat(b':') {
+                return None;
+            }
+            match key.as_str() {
+                "id" => id = Some(cursor.string()?),
+                "name" => name = Some(cursor.string()?),
+                "folders" => {
+                    if !cursor.eat(b'[') {
+                        return None;
+                    }
+                    if !cursor.eat(b']') {
+                        loop {
+                            folders.push(PathBuf::from(cursor.string()?));
+                            if cursor.eat(b',') {
+                                continue;
+                            }
+                            if cursor.eat(b']') {
+                                break;
+                            }
+                            return None;
+                        }
+                    }
+                }
+                "color" => color = cursor.number()?.max(0) as usize,
+                "index" => index_enabled = cursor.boolean()?,
+                _ => {
+                    cursor.string()?;
+                }
+            }
+            if cursor.eat(b',') {
+                continue;
+            }
+            if cursor.eat(b'}') {
+                break;
+            }
+            return None;
+        }
+    }
+    let id = id.filter(|value| !value.trim().is_empty())?;
+    build_workspace(id, &name?, folders, color, index_enabled).ok()
+}
+
+/// Whether a chat belongs to the given context: `Some(id)` is that
+/// workspace's chat list, `None` is quick tasks.
+fn chat_in_context(chat: &ChatThread, workspace: Option<&str>) -> bool {
+    chat.workspace_id.as_deref() == workspace
+}
+
+fn chats_in_context(chats: &[ChatThread], workspace: Option<&str>) -> Vec<ChatThread> {
+    chats
+        .iter()
+        .filter(|chat| chat_in_context(chat, workspace))
+        .cloned()
+        .collect()
+}
+
+/// Directories the workspace index never descends into: VCS internals
+/// and build output would drown the file list in noise.
+const INDEX_SKIP_DIRS: [&str; 3] = [".git", "target", "node_modules"];
+
+/// The index scan cap: enough to describe a real project, small enough
+/// that activation stays instant.
+const INDEX_FILE_CAP: usize = 2000;
+
+/// Bounded, std-only scan of a workspace's source folders collecting the
+/// file paths the file/search surfaces consume. Unreadable directories
+/// are skipped, never fatal; symlinks are not followed, so a link cycle
+/// cannot loop the scan.
+fn scan_workspace_files(folders: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack: Vec<PathBuf> = folders.to_vec();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if files.len() >= INDEX_FILE_CAP {
+                files.sort();
+                return files;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                let name = entry.file_name();
+                if !INDEX_SKIP_DIRS.iter().any(|skip| name == *skip) {
+                    stack.push(entry.path());
+                }
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    files.sort();
+    files
 }
 
 /// Which text field platform input belongs to (see `input_target`).
@@ -3513,6 +3838,7 @@ impl GlassPreview {
                         files: 0,
                         group: ChatGroup::Today,
                         kind: ChatKind::New,
+                        workspace_id: None,
                     },
                 );
                 id
@@ -11379,6 +11705,135 @@ mod tests {
             vec![ThinkingLevel::Fast, ThinkingLevel::Max]
         );
         assert_eq!(parsed[0].preset, None);
+    }
+
+    #[test]
+    fn workspaces_round_trip_through_the_prefs_json() {
+        let workspaces = vec![
+            build_workspace(
+                "ws-1".to_string(),
+                "Vibe \"Assembly\" \\ é",
+                vec![
+                    PathBuf::from("C:\\code\\vibe-assembly"),
+                    PathBuf::from("D:\\assets"),
+                ],
+                3,
+                true,
+            )
+            .expect("valid workspace"),
+            build_workspace(
+                "ws-2".to_string(),
+                "Router",
+                vec![PathBuf::from("/home/dev/router")],
+                0,
+                false,
+            )
+            .expect("valid workspace"),
+        ];
+        let json = workspaces_to_json(&workspaces, Some("ws-2"));
+        assert!(!json.contains('\n'), "the prefs value stays on one line");
+        let (parsed, active) = parse_workspaces(&json);
+        assert_eq!(parsed, workspaces);
+        assert_eq!(active.as_deref(), Some("ws-2"));
+        // No active workspace serializes without the key and parses to none.
+        let (_, active) = parse_workspaces(&workspaces_to_json(&workspaces, None));
+        assert_eq!(active, None);
+        // A dangling active id resolves to none, never to a guess.
+        let (_, active) = parse_workspaces("{\"active\":\"ws-gone\",\"workspaces\":[]}");
+        assert_eq!(active, None);
+        // Malformed blobs fail closed to no workspaces at all.
+        assert_eq!(parse_workspaces(""), (Vec::new(), None));
+        assert_eq!(parse_workspaces("not json"), (Vec::new(), None));
+        assert_eq!(
+            parse_workspaces("{\"workspaces\":[{\"id\":\"ws-1\""),
+            (Vec::new(), None)
+        );
+    }
+
+    #[test]
+    fn workspace_validation_fails_closed() {
+        let folder = vec![PathBuf::from("/tmp/project")];
+        assert!(build_workspace("ws".into(), "", folder.clone(), 0, false).is_err());
+        assert!(build_workspace("ws".into(), "   ", folder.clone(), 0, false).is_err());
+        assert!(build_workspace("ws".into(), "Named", Vec::new(), 0, false).is_err());
+        // Names are trimmed and out-of-range colours clamp into the palette.
+        let workspace = build_workspace("ws".into(), "  Named  ", folder, 99, true)
+            .expect("valid after clamping");
+        assert_eq!(workspace.name, "Named");
+        assert_eq!(workspace.color, WORKSPACE_COLORS.len() - 1);
+        assert_eq!(
+            workspace_color(workspace.color),
+            rgb(WORKSPACE_COLORS[WORKSPACE_COLORS.len() - 1])
+        );
+        // A stored entry that fails validation drops the whole blob.
+        let blob = "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"\",\"folders\":[\"/x\"],\"color\":0,\"index\":false}]}";
+        assert_eq!(parse_workspaces(blob), (Vec::new(), None));
+        // A negative stored colour clamps to the first palette entry.
+        let blob = "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\",\"folders\":[\"/x\"],\"color\":-4,\"index\":true}]}";
+        let (parsed, _) = parse_workspaces(blob);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].color, 0);
+        assert!(parsed[0].index_enabled);
+    }
+
+    #[test]
+    fn chats_filter_by_workspace_context() {
+        let thread = |id: u64, workspace_id: Option<&str>| ChatThread {
+            id,
+            title: format!("chat {id}"),
+            meta: String::new(),
+            files: 0,
+            group: ChatGroup::Today,
+            kind: ChatKind::New,
+            workspace_id: workspace_id.map(str::to_string),
+        };
+        let chats = vec![
+            thread(1, None),
+            thread(2, Some("ws-1")),
+            thread(3, Some("ws-1")),
+            thread(4, Some("ws-2")),
+            thread(5, None),
+        ];
+        let ids = |list: Vec<ChatThread>| list.iter().map(|chat| chat.id).collect::<Vec<_>>();
+        assert_eq!(ids(chats_in_context(&chats, None)), vec![1, 5]);
+        assert_eq!(ids(chats_in_context(&chats, Some("ws-1"))), vec![2, 3]);
+        assert_eq!(ids(chats_in_context(&chats, Some("ws-2"))), vec![4]);
+        assert!(chats_in_context(&chats, Some("ws-gone")).is_empty());
+        assert!(chat_in_context(&chats[0], None));
+        assert!(!chat_in_context(&chats[0], Some("ws-1")));
+    }
+
+    #[test]
+    fn workspace_index_scan_skips_noise_dirs() {
+        let root = std::env::temp_dir().join(format!("va-workspace-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["src", "target/debug", "node_modules/pkg", ".git/objects"] {
+            std::fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        for file in [
+            "src/main.rs",
+            "src/lib.rs",
+            "README.md",
+            "target/debug/build.rs",
+            "node_modules/pkg/index.js",
+            ".git/objects/pack",
+        ] {
+            std::fs::write(root.join(file), b"x").expect("write");
+        }
+        let files = scan_workspace_files(&[root.clone()]);
+        let names: Vec<String> = files
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&root)
+                    .expect("under root")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(names, vec!["README.md", "src/lib.rs", "src/main.rs"]);
+        // A missing folder scans as empty, never an error.
+        assert!(scan_workspace_files(&[root.join("gone")]).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
