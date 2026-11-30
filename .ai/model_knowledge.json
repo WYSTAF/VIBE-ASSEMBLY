@@ -21,7 +21,7 @@
     "chat":   { "primary_class": "fast",        "fallback_classes": ["workhorse", "flagship"], "why": "High-volume conversation; speed matters more than depth." },
     "code":   { "primary_class": "coder",       "fallback_classes": ["flagship", "reasoner"],  "why": "Precise diffs inside allowlists beat raw intelligence." },
     "debug":  { "primary_class": "reasoner",    "fallback_classes": ["flagship", "coder"],     "why": "Root-cause traversal rewards deliberate reasoning over speed." },
-    "hermes": { "primary_class": "workhorse",   "fallback_classes": ["fast", "flagship"],      "why": "Documentation is language-quality-bound, not latency-bound; mid-tier suffices." }
+    "agent":  { "primary_class": "workhorse",   "fallback_classes": ["fast", "flagship"],      "why": "Documentation is language-quality-bound, not latency-bound; mid-tier suffices." }
   },
   "models": [
     { "name": "Claude Sonnet family",        "aliases": ["claude-sonnet", "claude"],                 "class": "coder",         "context_tokens": 200000,  "notes": "Excellent instruction-following for allowlisted edits; strong agentic coding record." },

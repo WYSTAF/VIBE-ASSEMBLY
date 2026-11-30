@@ -326,7 +326,7 @@ mod tests {
             },
         );
         mode_requirements.insert(
-            "hermes".to_string(),
+            "agent".to_string(),
             ModeRequirement {
                 primary_class: "workhorse".to_string(),
                 fallback_classes: vec!["fast".to_string(), "flagship".to_string()],

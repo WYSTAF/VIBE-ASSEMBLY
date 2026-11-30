@@ -118,11 +118,11 @@ pub fn fetch_live_assignment(
     if let Some(s_obj) = raw_sizes.and_then(|v| v.as_object()) {
         for (k, v) in s_obj {
             if let Some(s) = v.as_str() {
-                sizes.insert(k.to_lowercase(), s.to_string());
+                sizes.insert(canonical_mode(k), s.to_string());
             }
         }
     } else if let Some(s_str) = raw_sizes.and_then(|v| v.as_str()) {
-        for m in &["boss", "code", "debug", "chat", "hermes"] {
+        for m in &["boss", "code", "debug", "chat", "agent"] {
             sizes.insert((*m).to_string(), s_str.to_string());
         }
     }
@@ -148,7 +148,7 @@ pub fn fetch_live_assignment(
             continue;
         };
 
-        let mode_norm = mode.to_lowercase();
+        let mode_norm = canonical_mode(mode);
         let size = sizes
             .get(&mode_norm)
             .cloned()
@@ -172,6 +172,18 @@ pub fn fetch_live_assignment(
         roles,
         recommended_ticket_sizes: sizes,
     })
+}
+
+/// Canonical planner-mode name. The docs mode was renamed from `hermes`
+/// to `agent`; legacy router payloads, combo files, and knowledge bases
+/// that still use the old name are normalized to the new one on ingest.
+fn canonical_mode(mode: &str) -> String {
+    let m = mode.to_lowercase();
+    if m == "hermes" {
+        "agent".to_string()
+    } else {
+        m
+    }
 }
 
 /// Resolve role allocations, first querying Vibe Router, and gracefully falling
@@ -207,7 +219,7 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
                 continue;
             }
             if let Some((mode, model)) = clean.split_once('=') {
-                locks.insert(mode.trim().to_lowercase(), model.trim().to_string());
+                locks.insert(canonical_mode(mode.trim()), model.trim().to_string());
             } else {
                 combo.push(clean.to_string());
             }
@@ -215,7 +227,7 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
     }
 
     let mut default_sizes = BTreeMap::new();
-    for m in &["boss", "code", "debug", "chat", "hermes"] {
+    for m in &["boss", "code", "debug", "chat", "agent"] {
         default_sizes.insert((*m).to_string(), "S".to_string());
     }
 
@@ -225,7 +237,7 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
             let mut roles = Vec::new();
             if let Some(reqs) = kb.get("mode_requirements").and_then(|v| v.as_object()) {
                 for (mode, req) in reqs {
-                    let mode_norm = mode.to_lowercase();
+                    let mode_norm = canonical_mode(mode);
                     let primary_class = req
                         .get("primary_class")
                         .and_then(|v| v.as_str())
@@ -266,7 +278,7 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
         ("chat", "fast"),
         ("code", "coder"),
         ("debug", "reasoner"),
-        ("hermes", "workhorse"),
+        ("agent", "workhorse"),
     ];
 
     let roles = modes

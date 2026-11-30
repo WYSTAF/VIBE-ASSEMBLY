@@ -36,13 +36,13 @@
 - **Boundary:** Read-only over workspace state; no mode may treat Mission Control as an executor. It suggests paste phrases; it never writes .ai files.
 - **Consequence:** New workspaces get their own UI by default; parser changes must keep lib/parser.js dependency-free so tests run on stock Node.
 
-## [ADR-010] Fifth Mode — Hermes, Docs & Release Herald
+## [ADR-010] Fifth Mode — Agent, Docs & Release Herald
 - **Date:** 2026-08-26
 - **Status:** Implemented
 - **Context:** The assembly line owned planning (Boss), conversation (Chat), execution (Code), and repair (Debug) — but nothing owned telling the world what was built. Docs drifted from code and release notes were ad hoc.
-- **Decision:** Add slug `5-hermes`: restricted-edit mode limited to markdown/docs/plans/README/CHANGELOG via fileRegex, no command group. Evidence-first rules: document only what exists on disk; publishing is always human-approved. Developer-selected role from three candidates (herald / orchestrator / scout-liaison); herald filled the real downstream gap.
+- **Decision:** Add slug `5-agent`: restricted-edit mode limited to markdown/docs/plans/README/CHANGELOG via fileRegex, no command group. Evidence-first rules: document only what exists on disk; publishing is always human-approved. Developer-selected role from three candidates (herald / orchestrator / scout-liaison); herald filled the real downstream gap.
 - **Boundary:** Documentation only. Never touches production code or .ai/active_task.md.
-- **Consequence:** Waves can end with an in-house documentation pass; contract pinned by tests so future edits cannot silently grant Hermes broader rights.
+- **Consequence:** Waves can end with an in-house documentation pass; contract pinned by tests so future edits cannot silently grant Agent broader rights.
 
 ## [ADR-011] Standard Project Templates
 - **Date:** 2026-08-26

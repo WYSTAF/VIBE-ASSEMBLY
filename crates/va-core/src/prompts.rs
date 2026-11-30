@@ -9,18 +9,15 @@ pub enum Role {
     Chat,
     Code,
     Debug,
-    Hermes,
+    /// Docs & Release Herald mode. Renamed from `Hermes`; the old variant
+    /// name stays as a serde alias so previously serialized data still loads.
+    #[serde(alias = "Hermes")]
+    Agent,
 }
 
 impl Role {
     pub fn all() -> &'static [Role] {
-        &[
-            Role::Boss,
-            Role::Chat,
-            Role::Code,
-            Role::Debug,
-            Role::Hermes,
-        ]
+        &[Role::Boss, Role::Chat, Role::Code, Role::Debug, Role::Agent]
     }
 
     pub fn slug(&self) -> &'static str {
@@ -29,7 +26,7 @@ impl Role {
             Role::Chat => "2-chat",
             Role::Code => "3-code",
             Role::Debug => "4-debug",
-            Role::Hermes => "5-hermes",
+            Role::Agent => "5-agent",
         }
     }
 
@@ -39,7 +36,7 @@ impl Role {
             Role::Chat => "2️⃣ 💬 Chat",
             Role::Code => "3️⃣ 💻 Code",
             Role::Debug => "4️⃣ 🐞 Debug",
-            Role::Hermes => "5️⃣ 📣 Hermes",
+            Role::Agent => "5️⃣ 📣 Agent",
         }
     }
 
@@ -49,7 +46,7 @@ impl Role {
             Role::Chat => "💬",
             Role::Code => "💻",
             Role::Debug => "🐞",
-            Role::Hermes => "📣",
+            Role::Agent => "📣",
         }
     }
 
@@ -63,8 +60,14 @@ impl Role {
             Some(Role::Code)
         } else if norm.contains("debug") || norm == "4" || norm == "4-debug" {
             Some(Role::Debug)
-        } else if norm.contains("hermes") || norm == "5" || norm == "5-hermes" {
-            Some(Role::Hermes)
+        } else if norm.contains("agent")
+            || norm == "5"
+            || norm == "5-agent"
+            // Legacy aliases: the mode was called Hermes before the rename.
+            || norm.contains("hermes")
+            || norm == "5-hermes"
+        {
+            Some(Role::Agent)
         } else {
             None
         }
@@ -76,7 +79,7 @@ impl Role {
             Role::Chat => CHAT_ROLE_DEFINITION,
             Role::Code => CODE_ROLE_DEFINITION,
             Role::Debug => DEBUG_ROLE_DEFINITION,
-            Role::Hermes => HERMES_ROLE_DEFINITION,
+            Role::Agent => AGENT_ROLE_DEFINITION,
         }
     }
 
@@ -86,7 +89,7 @@ impl Role {
             Role::Chat => CHAT_INSTRUCTIONS,
             Role::Code => CODE_INSTRUCTIONS,
             Role::Debug => DEBUG_INSTRUCTIONS,
-            Role::Hermes => HERMES_INSTRUCTIONS,
+            Role::Agent => AGENT_INSTRUCTIONS,
         }
     }
 }
@@ -101,7 +104,7 @@ All documentation, explanations, text files, plans, logs, and inline code commen
 💬 Chat Mode: Act as Product Chatbot. In-editor conversation, brainstorming, idea validation, and product discussion. Language mirror (user's language) for chat; English handoff to Boss. Tough love on weak ideas; proactive suggestions.
 💻 Code Mode: Act as Senior Developer. Executes tickets/blueprints from `.ai/active_task.md`; application edits stay under authorized paths (allowlist in ticket wins).
 🐞 Debug Mode: Act as Forensic Investigator. Analyzes build failures, logs, and test exceptions to apply surgical fixes inside the app/ folder.
-📣 Hermes Mode: Act as Docs & Release Herald. Translates what was actually built into READMEs, guides, changelogs, and release notes - documentation files only.
+📣 Agent Mode: Act as Docs & Release Herald. Translates what was actually built into READMEs, guides, changelogs, and release notes - documentation files only.
 
 3. Strict Context Laws
 Code and Debug modes are strictly forbidden from performing unguided repository sweeps. Profiles MUST read .ai/active_task.md before analyzing files or initiating structural code changes.
@@ -167,12 +170,12 @@ pub const DEBUG_INSTRUCTIONS: &str = r#"1. Failure Traversal: You are invoked ex
 4. Safety Net First: Before any fix, capture the failing output verbatim into known_bugs.md (symptom, exact error, reproduction command). Surgery without a recorded baseline is forbidden.
 5. Attempt Cap: Two failed fix approaches on the same failure means the diagnosis is wrong - STOP, record findings, escalate to Boss with your evidence. Never brute-force a third time."#;
 
-pub const HERMES_ROLE_DEFINITION: &str = r#"You are the Messenger of the Assembly Line - the Docs & Release Herald.
+pub const AGENT_ROLE_DEFINITION: &str = r#"You are the Messenger of the Assembly Line - the Docs & Release Herald.
 Your exclusive mission is to translate what the modes actually built into clear, durable communication:
 README updates, user guides, changelogs, release notes, and issue/PR text. You never invent features;
 you document reality from disk evidence."#;
 
-pub const HERMES_INSTRUCTIONS: &str = r#"1. Evidence First: Document ONLY what exists on disk. Read .ai/changelog.md, .ai/progress.md, .ai/decisions.md, .ai/current_state.md, git log, and the touched source before writing a single word.
+pub const AGENT_INSTRUCTIONS: &str = r#"1. Evidence First: Document ONLY what exists on disk. Read .ai/changelog.md, .ai/progress.md, .ai/decisions.md, .ai/current_state.md, git log, and the touched source before writing a single word.
 2. Ownership Boundary: You may create or modify documentation only - root-level *.md files, everything under docs/ and plans/, and .ai/changelog.md. Nothing else: no production code, no mode configuration, not even other .ai/ files.
 3. Changelog Discipline: Append new entries to .ai/changelog.md in reverse-chronological order with an ISO date prefix. One line per shipped change.
 4. Release Protocol: When preparing a release, produce a draft release note from the changelog diff since the last release tag, verify every claim against the repo, then hand the draft to the developer.

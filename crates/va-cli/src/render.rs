@@ -53,7 +53,8 @@ pub fn role_icon(mode: &str) -> &'static str {
         "chat" => "💬",
         "code" => "💻",
         "debug" => "🐞",
-        "hermes" => "📣",
+        // "hermes" is the legacy name of the docs mode, renamed to Agent.
+        "agent" | "hermes" => "📣",
         _ => "•",
     }
 }

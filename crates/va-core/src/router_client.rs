@@ -853,6 +853,18 @@ fn pick<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
     None
 }
 
+/// Canonical planner-mode name. The docs mode was renamed from `hermes`
+/// to `agent`; gateway payloads that still use the old name are
+/// normalized to the new one on ingest.
+fn canonical_mode(mode: &str) -> String {
+    let m = mode.to_lowercase();
+    if m == "hermes" {
+        "agent".to_string()
+    } else {
+        m
+    }
+}
+
 /// Interpret the assignment payload. Accepts `roles`, `assignments`, or a
 /// top-level map of mode → model.
 pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
@@ -891,11 +903,11 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
     {
         for (k, v) in obj {
             if let Some(s) = v.as_str() {
-                sizes.insert(k.to_lowercase(), s.to_string());
+                sizes.insert(canonical_mode(k), s.to_string());
             }
         }
     } else if let Some(one) = pick(&json, &["ticket_size", "recommended_ticket_size"]) {
-        for m in ["boss", "code", "debug", "judge", "hermes", "chat"] {
+        for m in ["boss", "code", "debug", "judge", "agent", "chat"] {
             sizes.insert(m.to_string(), one.to_string());
         }
     }
@@ -909,8 +921,8 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
         {
             continue;
         }
-        let norm_mode = mode.to_lowercase();
-        if !["boss", "code", "debug", "judge", "hermes", "chat"].contains(&norm_mode.as_str()) {
+        let norm_mode = canonical_mode(mode);
+        if !["boss", "code", "debug", "judge", "agent", "chat"].contains(&norm_mode.as_str()) {
             continue;
         }
 
@@ -1377,6 +1389,22 @@ mod tests {
     }
 
     #[test]
+    fn legacy_hermes_mode_normalizes_to_agent() {
+        // The docs mode was renamed Hermes → Agent; gateways that still
+        // answer with the old name must land on the canonical one.
+        let body = r#"{"roles":{"hermes":{"model":"gemini-2.0-flash","class":"workhorse"}},
+            "recommended_ticket_sizes":{"hermes":"S"}}"#;
+        let a = parse_assignment(body).unwrap();
+        assert_eq!(a.roles.len(), 1);
+        assert_eq!(a.roles[0].mode, "agent");
+        assert_eq!(
+            a.roles[0].recommended_ticket_size.as_deref(),
+            Some("S"),
+            "ticket size keyed by the legacy name must follow the rename"
+        );
+    }
+
+    #[test]
     fn parses_string_form_roles() {
         let body = r#"{"assignments":{"boss":"claude-opus","code":"qwen3-coder"}}"#;
         let a = parse_assignment(body).unwrap();
@@ -1457,7 +1485,7 @@ mod tests {
         assert!(roles.contains(&"debug"));
         assert!(roles.contains(&"judge"));
         assert!(roles.contains(&"chat"));
-        assert!(roles.contains(&"hermes"));
+        assert!(roles.contains(&"agent"));
     }
 
     #[test]

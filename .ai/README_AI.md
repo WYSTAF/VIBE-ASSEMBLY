@@ -16,8 +16,8 @@ this file before executing a task.
    ticket's `files_allowed` allowlist.
 4. **Chat / Architect** is read-only. It never patches, writes files, or runs
    mutating commands.
-5. **Hermes** may append dated entries to `.ai/changelog.md` (Boss keeps the
-   structure) and owns root-level `*.md`, `docs/`, and `plans/`. Hermes writes
+5. **Agent** may append dated entries to `.ai/changelog.md` (Boss keeps the
+   structure) and owns root-level `*.md`, `docs/`, and `plans/`. Agent writes
    only from disk evidence and never touches production code or
    `.ai/active_task.md`.
 

@@ -168,7 +168,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_auto_combo",
-                    "description": "Compute optimal 6-role model allocation for Boss, Code, Debug, Judge, Chat, Hermes.",
+                    "description": "Compute optimal 6-role model allocation for Boss, Code, Debug, Judge, Chat, Agent.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {

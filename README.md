@@ -59,7 +59,7 @@ both desktop surfaces also expose a live context meter.
 | Debug | Repairs a failed verification from pinned diagnostics |
 | Judge | Deterministic anti-slop gate, independent of the coding model |
 | Chat | Answers questions without writing files |
-| Hermes | Documentation and release notes, written from disk evidence |
+| Agent | Documentation and release notes, written from disk evidence |
 
 The live loop is:
 

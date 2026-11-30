@@ -3,7 +3,7 @@
 ## Role Allocation
 
 The allocator covers six roles: `boss`, `code`, `debug`, `judge`, `chat`, and
-`hermes`. The router is queried for a live assignment; if the assignment
+`agent`. The router is queried for a live assignment; if the assignment
 endpoint is unavailable or returns 404, `GET /v1/models` feeds the heuristic
 auto-combo. A pinned `--model` wins over every other source.
 

@@ -22,7 +22,10 @@ pub enum Role {
     Code,
     Debug,
     Judge,
-    Hermes,
+    /// Docs/release-notes role. Renamed from `Hermes`; the old variant
+    /// name stays as a serde alias so previously serialized data still loads.
+    #[serde(alias = "Hermes")]
+    Agent,
     Chat,
 }
 
@@ -33,7 +36,7 @@ impl Role {
             Role::Code,
             Role::Debug,
             Role::Judge,
-            Role::Hermes,
+            Role::Agent,
             Role::Chat,
         ]
     }
@@ -44,7 +47,7 @@ impl Role {
             Role::Code => "code",
             Role::Debug => "debug",
             Role::Judge => "judge",
-            Role::Hermes => "hermes",
+            Role::Agent => "agent",
             Role::Chat => "chat",
         }
     }
@@ -55,7 +58,9 @@ impl Role {
             "code" => Some(Role::Code),
             "debug" => Some(Role::Debug),
             "judge" => Some(Role::Judge),
-            "hermes" => Some(Role::Hermes),
+            "agent" => Some(Role::Agent),
+            // Legacy alias: the role was called Hermes before the rename.
+            "hermes" => Some(Role::Agent),
             "chat" => Some(Role::Chat),
             _ => None,
         }
@@ -211,7 +216,7 @@ impl Fitness {
             Role::Debug => self.reasoning * 0.7 + self.coding * 0.3,
             // A judge must be strict and fast, not clever-but-sloppy.
             Role::Judge => self.speed * 0.4 + self.reasoning * 0.4 + self.coding * 0.2,
-            Role::Hermes => self.speed * 0.6 + self.coding * 0.2 + self.reasoning * 0.2,
+            Role::Agent => self.speed * 0.6 + self.coding * 0.2 + self.reasoning * 0.2,
             Role::Chat => self.speed,
         }
     }
@@ -239,7 +244,7 @@ pub fn score_model(name: &str, baseline: f32) -> Fitness {
             reasoning: b.arena_elo.unwrap_or(1200) as f32 / 1600.0,
             coding: b.swe_bench.unwrap_or(40.0) / 100.0,
             // Throughput, not a coding metric: a fast model is fast at
-            // everything, and Chat/Hermes are latency-bound.
+            // everything, and Chat/Agent are latency-bound.
             speed: b.tps.unwrap_or(60) as f32 / 250.0,
             class: b.class.clone().unwrap_or_else(|| "workhorse".into()),
             curated: true,
@@ -573,10 +578,10 @@ mod tests {
             0.5,
         );
         let chat = plan.iter().find(|a| a.role == Role::Chat).unwrap();
-        let hermes = plan.iter().find(|a| a.role == Role::Hermes).unwrap();
+        let agent = plan.iter().find(|a| a.role == Role::Agent).unwrap();
         let boss = plan.iter().find(|a| a.role == Role::Boss).unwrap();
         assert_eq!(chat.model, "gemini-2.0-flash");
-        assert_eq!(hermes.model, "gemini-2.0-flash");
+        assert_eq!(agent.model, "gemini-2.0-flash");
         assert_eq!(boss.model, "qwen3-coder");
     }
 
