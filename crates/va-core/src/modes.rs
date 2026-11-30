@@ -407,6 +407,7 @@ pub enum ReasoningEffort {
     /// Omit `reasoning_effort`; the model decides.
     #[default]
     Auto,
+    Minimal,
     Low,
     Medium,
     High,
@@ -414,17 +415,38 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
-    pub const ALL: [ReasoningEffort; 5] = [
+    pub const ALL: [ReasoningEffort; 6] = [
         ReasoningEffort::Auto,
+        ReasoningEffort::Minimal,
         ReasoningEffort::Low,
         ReasoningEffort::Medium,
         ReasoningEffort::High,
         ReasoningEffort::XHigh,
     ];
 
+    /// Model-id classes that reject an explicit `reasoning_effort` outright:
+    /// fast-tier models never receive the field. Shared by
+    /// `resolve_for_model` and `supported_ladder` so the two never diverge.
+    const NO_EFFORT_CLASSES: [&str; 9] = [
+        "mini", "nano", "flash", "haiku", "fast", "llama", "mistral", "lite", "small",
+    ];
+
+    /// Families that honour `minimal`; elsewhere `Minimal` coerces up to
+    /// `Low`, the least effort every reasoning model accepts.
+    const MINIMAL_CAPABLE: [&str; 2] = ["gpt-5", "codex"];
+
+    /// Families that honour `xhigh`; elsewhere `XHigh` coerces down to
+    /// `High`.
+    const XHIGH_CAPABLE: [&str; 5] = ["gpt-5", "codex", "o3", "o4", "opus"];
+
+    fn in_class(id: &str, classes: &[&str]) -> bool {
+        classes.iter().any(|class| id.contains(class))
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ReasoningEffort::Auto => "auto",
+            ReasoningEffort::Minimal => "minimal",
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
@@ -432,10 +454,11 @@ impl ReasoningEffort {
         }
     }
 
-    /// UI ladder label (Auto / Fast / Balanced / Deep / Max).
+    /// UI ladder label (Auto / Minimal / Fast / Balanced / Deep / Max).
     pub fn label(self) -> &'static str {
         match self {
             ReasoningEffort::Auto => "Auto",
+            ReasoningEffort::Minimal => "Minimal",
             ReasoningEffort::Low => "Fast",
             ReasoningEffort::Medium => "Balanced",
             ReasoningEffort::High => "Deep",
@@ -454,8 +477,9 @@ impl ReasoningEffort {
     /// Fail-closed coercion: fast-tier models (mini/nano/flash/haiku/llama/
     /// mistral classes) reject explicit effort, and some models reject
     /// `reasoning_effort` combined with tools, so both cases omit the field.
-    /// `XHigh` is only advertised by the newest reasoning families; elsewhere
-    /// it coerces down to `High`.
+    /// `Minimal` is only honoured by the newest OpenAI families; elsewhere
+    /// it coerces up to `Low`. `XHigh` is only advertised by the newest
+    /// reasoning families; elsewhere it coerces down to `High`.
     pub fn resolve_for_model(
         self,
         model_id: &str,
@@ -465,21 +489,48 @@ impl ReasoningEffort {
             return (None, None);
         }
         let id = model_id.to_ascii_lowercase();
-        const NO_EFFORT: [&str; 9] = [
-            "mini", "nano", "flash", "haiku", "fast", "llama", "mistral", "lite", "small",
-        ];
-        if has_tools || NO_EFFORT.iter().any(|class| id.contains(class)) {
+        if has_tools || Self::in_class(&id, &Self::NO_EFFORT_CLASSES) {
             return (None, None);
         }
-        const XHIGH_CAPABLE: [&str; 5] = ["gpt-5", "codex", "o3", "o4", "opus"];
-        let effective = if self == ReasoningEffort::XHigh
-            && !XHIGH_CAPABLE.iter().any(|family| id.contains(family))
-        {
-            ReasoningEffort::High
-        } else {
-            self
+        let effective = match self {
+            ReasoningEffort::Minimal if !Self::in_class(&id, &Self::MINIMAL_CAPABLE) => {
+                ReasoningEffort::Low
+            }
+            ReasoningEffort::XHigh if !Self::in_class(&id, &Self::XHIGH_CAPABLE) => {
+                ReasoningEffort::High
+            }
+            other => other,
         };
         (Some(effective.as_str()), Some(effective))
+    }
+
+    /// The explicit levels a model supports, in ladder order, excluding
+    /// `Auto` (which is always available: it just omits the field). This is
+    /// the single source of truth UIs use to build a per-model effort
+    /// ladder; it derives from the same class tables as `resolve_for_model`,
+    /// so what the ladder offers is exactly what resolution honours.
+    ///
+    /// Fail-closed: fast-tier models support nothing, and unknown or custom
+    /// ids get the conservative `[Low, Medium, High]` trio every reasoning
+    /// model accepts — never `Minimal` or `XHigh` on a guess.
+    pub fn supported_ladder(model_id: &str) -> Vec<ReasoningEffort> {
+        let id = model_id.to_ascii_lowercase();
+        if Self::in_class(&id, &Self::NO_EFFORT_CLASSES) {
+            return Vec::new();
+        }
+        let mut ladder = Vec::with_capacity(5);
+        if Self::in_class(&id, &Self::MINIMAL_CAPABLE) {
+            ladder.push(ReasoningEffort::Minimal);
+        }
+        ladder.extend([
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+        ]);
+        if Self::in_class(&id, &Self::XHIGH_CAPABLE) {
+            ladder.push(ReasoningEffort::XHigh);
+        }
+        ladder
     }
 }
 
@@ -495,12 +546,13 @@ impl FromStr for ReasoningEffort {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(ReasoningEffort::Auto),
+            "minimal" => Ok(ReasoningEffort::Minimal),
             "low" | "fast" => Ok(ReasoningEffort::Low),
             "medium" | "balanced" => Ok(ReasoningEffort::Medium),
             "high" | "deep" => Ok(ReasoningEffort::High),
             "xhigh" | "x-high" | "max" => Ok(ReasoningEffort::XHigh),
             other => Err(format!(
-                "unknown effort `{other}` (expected auto|low|medium|high|xhigh)"
+                "unknown effort `{other}` (expected auto|minimal|low|medium|high|xhigh)"
             )),
         }
     }
@@ -642,6 +694,7 @@ mod tests {
     #[test]
     fn effort_parsing_accepts_wire_and_ui_names_and_rejects_garbage() {
         assert_eq!("auto".parse(), Ok(ReasoningEffort::Auto));
+        assert_eq!("minimal".parse(), Ok(ReasoningEffort::Minimal));
         assert_eq!("low".parse(), Ok(ReasoningEffort::Low));
         assert_eq!("fast".parse(), Ok(ReasoningEffort::Low));
         assert_eq!("balanced".parse(), Ok(ReasoningEffort::Medium));
@@ -655,9 +708,15 @@ mod tests {
     #[test]
     fn effort_wire_strings_and_labels_match_the_ladder() {
         let wire: Vec<&str> = ReasoningEffort::ALL.iter().map(|e| e.as_str()).collect();
-        assert_eq!(wire, vec!["auto", "low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            wire,
+            vec!["auto", "minimal", "low", "medium", "high", "xhigh"]
+        );
         let labels: Vec<&str> = ReasoningEffort::ALL.iter().map(|e| e.label()).collect();
-        assert_eq!(labels, vec!["Auto", "Fast", "Balanced", "Deep", "Max"]);
+        assert_eq!(
+            labels,
+            vec!["Auto", "Minimal", "Fast", "Balanced", "Deep", "Max"]
+        );
         assert_eq!(ReasoningEffort::default(), ReasoningEffort::Auto);
         for effort in ReasoningEffort::ALL {
             assert_eq!(effort.to_string().parse(), Ok(effort));
@@ -710,6 +769,106 @@ mod tests {
             ReasoningEffort::XHigh.resolve_for_model("deepseek-r1", false),
             (Some("high"), Some(ReasoningEffort::High))
         );
+    }
+
+    #[test]
+    fn effort_minimal_only_survives_on_capable_families() {
+        // GPT-5 / Codex honour minimal on the wire.
+        assert_eq!(
+            ReasoningEffort::Minimal.resolve_for_model("gpt-5.5", false),
+            (Some("minimal"), Some(ReasoningEffort::Minimal))
+        );
+        assert_eq!(
+            ReasoningEffort::Minimal.resolve_for_model("gpt-5.2-codex", false),
+            (Some("minimal"), Some(ReasoningEffort::Minimal))
+        );
+        // Everywhere else minimal coerces up to low, never down to omission.
+        assert_eq!(
+            ReasoningEffort::Minimal.resolve_for_model("claude-sonnet-4.6", false),
+            (Some("low"), Some(ReasoningEffort::Low))
+        );
+        assert_eq!(
+            ReasoningEffort::Minimal.resolve_for_model("some-custom-model", false),
+            (Some("low"), Some(ReasoningEffort::Low))
+        );
+        // Fast-tier models still omit the field entirely.
+        assert_eq!(
+            ReasoningEffort::Minimal.resolve_for_model("gpt-4o-mini", false),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn effort_ladder_is_empty_for_fast_tier_models() {
+        for model in ["claude-haiku-4.5", "llama-3.3-70b", "gemini-2.5-flash"] {
+            assert!(
+                ReasoningEffort::supported_ladder(model).is_empty(),
+                "{model} must offer no explicit levels"
+            );
+        }
+        // "gpt-5-mini" names both a capable family and the mini class;
+        // the no-effort class wins, fail-closed.
+        assert!(ReasoningEffort::supported_ladder("gpt-5-mini").is_empty());
+    }
+
+    #[test]
+    fn effort_ladder_matches_each_models_capabilities() {
+        use ReasoningEffort::{High, Low, Medium, Minimal, XHigh};
+        // GPT-5 family: the full ladder, minimal through xhigh.
+        assert_eq!(
+            ReasoningEffort::supported_ladder("gpt-5.5"),
+            vec![Minimal, Low, Medium, High, XHigh]
+        );
+        // Opus honours xhigh but not minimal.
+        assert_eq!(
+            ReasoningEffort::supported_ladder("claude-opus-4.6"),
+            vec![Low, Medium, High, XHigh]
+        );
+        // Unknown / custom ids get the conservative trio, nothing guessed.
+        assert_eq!(
+            ReasoningEffort::supported_ladder("some-custom-model"),
+            vec![Low, Medium, High]
+        );
+        assert_eq!(
+            ReasoningEffort::supported_ladder("claude-sonnet-4.6"),
+            vec![Low, Medium, High]
+        );
+    }
+
+    #[test]
+    fn effort_ladder_agrees_with_resolution() {
+        // Every offered level resolves to itself or a neighbour inside the
+        // same ladder; every level outside the ladder coerces into it (or
+        // omits, for Auto). The ladder and the resolver share class tables,
+        // so this must hold for any id.
+        for model in [
+            "gpt-5.5",
+            "claude-opus-4.6",
+            "claude-sonnet-4.6",
+            "some-custom-model",
+            "deepseek-r1",
+        ] {
+            let ladder = ReasoningEffort::supported_ladder(model);
+            assert!(!ladder.is_empty(), "{model} should offer levels");
+            for effort in ReasoningEffort::ALL {
+                let (_, effective) = effort.resolve_for_model(model, false);
+                match effective {
+                    None => assert_eq!(effort, ReasoningEffort::Auto),
+                    Some(level) => assert!(
+                        ladder.contains(&level),
+                        "{model}: resolved {level} must be on its ladder {ladder:?}"
+                    ),
+                }
+            }
+            for level in &ladder {
+                let (_, effective) = level.resolve_for_model(model, false);
+                assert_eq!(
+                    effective,
+                    Some(*level),
+                    "{model}: {level} must resolve to itself"
+                );
+            }
+        }
     }
 
     #[test]
