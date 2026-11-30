@@ -4832,19 +4832,32 @@ fn rail(chats: &[ChatThread], active_chat: u64, cx: &mut Context<GlassPreview>) 
         )
         .child(div().h(px(8.0)))
         .child(chat_section_label("TODAY"))
-        .children(
-            chats
-                .iter()
-                .filter(|chat| chat.group == ChatGroup::Today)
-                .map(|chat| chat_row(chat, chat.id == active_chat, cx)),
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                // The active row paints a tinted, bordered fill, so rows
+                // need air between them — the same 6px the History card
+                // puts between its identical rows. As direct children of
+                // the rail they stacked flush and the fill touched the
+                // next row.
+                .gap(px(6.0))
+                .children(
+                    chats
+                        .iter()
+                        .filter(|chat| chat.group == ChatGroup::Today)
+                        .map(|chat| chat_row(chat, chat.id == active_chat, cx)),
+                ),
         )
         .child(div().h(px(12.0)))
         .child(chat_section_label("YESTERDAY"))
-        .children(
-            chats
-                .iter()
-                .filter(|chat| chat.group == ChatGroup::Yesterday)
-                .map(|chat| chat_row(chat, chat.id == active_chat, cx)),
+        .child(
+            div().flex().flex_col().gap(px(6.0)).children(
+                chats
+                    .iter()
+                    .filter(|chat| chat.group == ChatGroup::Yesterday)
+                    .map(|chat| chat_row(chat, chat.id == active_chat, cx)),
+            ),
         )
         .child(div().flex_1())
         .child(project_chip())
