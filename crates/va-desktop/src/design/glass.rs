@@ -160,19 +160,42 @@ fn press_wash() -> Rgba {
     tint(0x1F)
 }
 
+// Panel gradient stops. The edge fades borrow these so a fade's opaque end
+// always matches the panel where it lands.
+const PANEL_DAY_TOP: u32 = 0xFCFAF5;
+const PANEL_DAY_BOTTOM: u32 = 0xF2EDE3;
+const PANEL_NIGHT_TOP: u32 = 0x141416;
+const PANEL_NIGHT_BOTTOM: u32 = 0x0C0C0E;
+
+fn panel_top_base() -> u32 {
+    if day() {
+        PANEL_DAY_TOP
+    } else {
+        PANEL_NIGHT_TOP
+    }
+}
+
+fn panel_bottom_base() -> u32 {
+    if day() {
+        PANEL_DAY_BOTTOM
+    } else {
+        PANEL_NIGHT_BOTTOM
+    }
+}
+
 // Panels are solid; glass is a deliberate accent, not the default surface.
 fn panel_fill() -> Background {
     if day() {
         linear_gradient(
             180.0,
-            linear_color_stop(rgb(0xFCFAF5), 0.0),
-            linear_color_stop(rgb(0xF2EDE3), 1.0),
+            linear_color_stop(rgb(PANEL_DAY_TOP), 0.0),
+            linear_color_stop(rgb(PANEL_DAY_BOTTOM), 1.0),
         )
     } else {
         linear_gradient(
             180.0,
-            linear_color_stop(rgb(0x141416), 0.0),
-            linear_color_stop(rgb(0x0C0C0E), 1.0),
+            linear_color_stop(rgb(PANEL_NIGHT_TOP), 0.0),
+            linear_color_stop(rgb(PANEL_NIGHT_BOTTOM), 1.0),
         )
     }
 }
@@ -282,7 +305,10 @@ fn sheet_fill() -> Background {
 }
 
 fn panel_top_fade(alpha: u8) -> Rgba {
-    veil(if day() { 0xFCFAF5 } else { 0x141416 }, alpha)
+    veil(panel_top_base(), alpha)
+}
+fn panel_bottom_fade(alpha: u8) -> Rgba {
+    veil(panel_bottom_base(), alpha)
 }
 fn drawer_top_fade(alpha: u8) -> Rgba {
     veil(if day() { 0xFDFAF4 } else { 0x17171A }, alpha)
@@ -3959,7 +3985,10 @@ fn conversation(
                         )),
                 )
                 // Scrolled-up content also meets the composer; soften that cut
-                // the same way as the header edge.
+                // the same way as the header edge. This fade lands on the
+                // panel's bottom colour, so it stays invisible against the
+                // panel — the bright top colour here used to read as a
+                // luminous band floating above the composer.
                 .child(
                     div()
                         .absolute()
@@ -3969,10 +3998,25 @@ fn conversation(
                         .h(px(20.0))
                         .bg(linear_gradient(
                             180.0,
-                            linear_color_stop(panel_top_fade(0x00), 0.0),
-                            linear_color_stop(panel_top_fade(0xFF), 1.0),
+                            linear_color_stop(panel_bottom_fade(0x00), 0.0),
+                            linear_color_stop(panel_bottom_fade(0xFF), 1.0),
                         )),
                 ),
+        )
+        // The luminous halo lives at the panel's very bottom edge, behind
+        // the composer card, instead of floating at the thread boundary.
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(20.0))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(panel_top_fade(0x00), 0.0),
+                    linear_color_stop(panel_top_fade(0xFF), 1.0),
+                )),
         )
         .child(composer(
             compact,
@@ -9389,6 +9433,19 @@ mod tests {
     fn context_ring_kisses_the_blade_edge() {
         let outer_edge = CONTEXT_ARC_CX + CONTEXT_RING_R + CONTEXT_RING_STROKE / 2.0;
         assert!((outer_edge - BLADE_W).abs() < 0.25);
+    }
+
+    #[test]
+    fn thread_bottom_fade_lands_on_the_panel_bottom_colour() {
+        // The halo bug: the thread's bottom fade ended on the panel's bright
+        // top colour, which read as a luminous band above the composer. It
+        // must land on the panel's bottom stop in both themes, while the
+        // relocated halo keeps the bright top colour at the panel's edge.
+        assert_ne!(PANEL_DAY_BOTTOM, PANEL_DAY_TOP);
+        assert_ne!(PANEL_NIGHT_BOTTOM, PANEL_NIGHT_TOP);
+        assert_eq!(panel_bottom_fade(0xFF), veil(panel_bottom_base(), 0xFF));
+        assert_ne!(panel_bottom_fade(0xFF), panel_top_fade(0xFF));
+        assert_eq!(panel_top_fade(0xFF), veil(panel_top_base(), 0xFF));
     }
 
     #[test]
