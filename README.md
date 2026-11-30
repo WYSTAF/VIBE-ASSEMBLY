@@ -90,12 +90,12 @@ cargo install --path crates/va-cli
 
 The release binaries are:
 
-- Windows desktop: `Vibe Assembly.exe`
-- Windows CLI: `vibe-assembly.exe`
-- Linux CLI (x86_64, headless): `Vibe Assembly Linux`
+- Windows desktop — **Vibe Assembly**: `Vibe Assembly.exe`
+- Windows CLI — **Vibe Assembly CLI**: `vibe-assembly.exe`
+- Linux CLI (x86_64, headless) — **Vibe Assembly CLI**: `Vibe Assembly CLI`
 
-Linux currently ships the headless CLI only. The GPUI desktop and Win32
-computer-use overlay remain Windows-only.
+Linux currently ships the headless Vibe Assembly CLI only. The GPUI desktop
+(Vibe Assembly) and Win32 computer-use overlay remain Windows-only.
 
 Both CLIs support `--version` and `--help` without starting an interactive
 runtime. Desktop also supports `-V` / `-h`, rejects unknown options, and lists

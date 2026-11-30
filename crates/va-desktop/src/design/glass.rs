@@ -412,11 +412,20 @@ const CONTEXT_ARC_CX: f32 = 24.8;
 const CONTEXT_ARC_CY: f32 = 291.6;
 const CONTEXT_ARC_START: f32 = -108.4;
 const CONTEXT_ARC_SPAN: f32 = 126.8;
+// On hover the context arc morphs into a full ring around the same centre:
+// radius, start and span all interpolate to these values, so the filled
+// fraction is preserved (filled = span * used at every point of the morph).
+// The ring is anchored to the blade: CONTEXT_ARC_CX + CONTEXT_RING_R +
+// CONTEXT_RING_STROKE / 2 = 48.1, within 0.25 of BLADE_W (48.3), so the
+// expanded ring's outer stroke edge kisses the blade's right edge line.
+const CONTEXT_RING_R: f32 = 22.0;
+const CONTEXT_RING_STROKE: f32 = 2.6;
+const CONTEXT_RING_START: f32 = -90.0;
 const NAV_STACK_H: f32 = 308.0;
 // The drawer floats 12px off the window edge and its cards run the full
-// width; the nav rides on top of them with its own margin from the edge.
+// width; the nav rides on top of them, flush with the window edge.
 const EDGE_INSET: f32 = 12.0;
-const NAV_INSET: f32 = 12.0;
+const NAV_INSET: f32 = 0.0;
 const DRAWER_W: f32 = 408.0;
 // Card surfaces stay full-bleed under the floating nav, but their text stops
 // this far from the card's right edge so stats and row links are never hidden
@@ -1775,6 +1784,7 @@ pub struct GlassPreview {
     show_tokens: bool,
     show_warnings: bool,
     context_hovered: bool,
+    context_epoch: usize,
     compacted: HashSet<u64>,
     editor_file: EditorFile,
     selected_change: &'static str,
@@ -1874,6 +1884,7 @@ impl GlassPreview {
             show_tokens: false,
             show_warnings: false,
             context_hovered: false,
+            context_epoch: 0,
             compacted: HashSet::new(),
             editor_file: EditorFile::Theme,
             selected_change: "theme.rs",
@@ -2797,6 +2808,7 @@ impl Render for GlassPreview {
         let show_tokens = self.show_tokens;
         let show_warnings = self.show_warnings;
         let context_hovered = self.context_hovered;
+        let context_epoch = self.context_epoch;
         let editor_file = self.editor_file;
         let selected_change = self.selected_change;
         let all_runs = self.all_runs;
@@ -2973,6 +2985,7 @@ impl Render for GlassPreview {
                             show_tokens,
                             show_warnings,
                             context_hovered,
+                            context_epoch,
                             context_used,
                             compacted,
                             editor_file,
@@ -7394,6 +7407,7 @@ struct EdgeState {
     show_tokens: bool,
     show_warnings: bool,
     context_hovered: bool,
+    context_epoch: usize,
     context_used: f32,
     compacted: bool,
     editor_file: EditorFile,
@@ -7421,10 +7435,13 @@ fn edge_overlay(
     let EdgeState { open, epoch, .. } = state;
     div()
         .id("glass-edge-zone")
+        // The zone itself sits flush with the window's right edge so the nav
+        // blade can touch the frame; the drawer keeps its own EDGE_INSET
+        // inside the zone (see edge_drawer), preserving its floating offset.
         .absolute()
         .top_0()
         .bottom(px(8.0))
-        .right(px(EDGE_INSET))
+        .right(px(0.0))
         .child(edge_drawer(state.clone(), repo, focus, scroll, cx))
         .child(nav_column(state, focus, cx))
         .with_animation(
@@ -7466,7 +7483,7 @@ fn edge_drawer(
         .absolute()
         .top_0()
         .bottom_0()
-        .right_0()
+        .right(px(EDGE_INSET))
         .overflow_hidden()
         .rounded(px(R_LG))
         .bg(drawer_fill())
@@ -8297,7 +8314,7 @@ fn nav_column(state: EdgeState, focus: &FocusHandle, cx: &mut Context<GlassPrevi
         .w(px(NAV_W))
         .flex()
         .flex_col()
-        .items_center()
+        .items_end()
         .justify_center()
         .child(
             // The blade silhouette is painted first so the icons and the
@@ -8365,10 +8382,49 @@ fn nav_blade_paint() -> impl IntoElement {
     )
 }
 
+/// Hover expansion of the context ring, with the same contract as
+/// `edge_reveal`: no animation has run yet at epoch 0, `t` runs the morph
+/// forward while hovered and backward once the pointer leaves.
+fn context_expand(hovered: bool, epoch: usize, t: f32) -> f32 {
+    let value = if epoch == 0 {
+        0.0
+    } else if hovered {
+        t
+    } else {
+        1.0 - t
+    };
+    value.clamp(0.0, 1.0)
+}
+
+/// The arc's span grows from the collapsed curl to a full circle on hover.
+fn context_span_degrees(expand: f32) -> f32 {
+    CONTEXT_ARC_SPAN + (360.0 - CONTEXT_ARC_SPAN) * expand.clamp(0.0, 1.0)
+}
+
+/// The arc's start rotates to the top of the circle as it expands.
+fn context_start_degrees(expand: f32) -> f32 {
+    CONTEXT_ARC_START + (CONTEXT_RING_START - CONTEXT_ARC_START) * expand.clamp(0.0, 1.0)
+}
+
+fn context_radius(expand: f32) -> f32 {
+    CONTEXT_ARC_R + (CONTEXT_RING_R - CONTEXT_ARC_R) * expand.clamp(0.0, 1.0)
+}
+
+/// The filled share is span-relative at every point of the morph: half full
+/// collapsed (63.4 degrees of 126.8) is half full expanded (180 of 360).
+fn context_filled_degrees(used: f32, expand: f32) -> f32 {
+    context_span_degrees(expand) * used.clamp(0.0, 1.0)
+}
+
+fn context_percent(used: f32) -> i32 {
+    (used.clamp(0.0, 1.0) * 100.0).round() as i32
+}
+
 fn context_arc(state: EdgeState, cx: &mut Context<GlassPreview>) -> Stateful<Div> {
     let used = state.context_used;
     let hovered = state.context_hovered;
-    let percent = (used * 100.0).round() as i32;
+    let epoch = state.context_epoch;
+    let percent = context_percent(used);
     let tokens = (used * 120.0).round() as u32;
     let tooltip = if used == 0.0 {
         "Context window - nothing used yet - click to compact".to_string()
@@ -8379,77 +8435,165 @@ fn context_arc(state: EdgeState, cx: &mut Context<GlassPreview>) -> Stateful<Div
     };
     div()
         .id("glass-context")
+        // The hit box is sized for the expanded ring and centred on the blade
+        // tip curl, so the centre never moves while the ring morphs.
         .absolute()
-        .left(px(CONTEXT_ARC_CX - CONTEXT_ARC_R))
-        .top(px(CONTEXT_ARC_CY - CONTEXT_ARC_R))
-        .size(px(CONTEXT_ARC_R * 2.0))
+        .left(px(CONTEXT_ARC_CX - CONTEXT_RING_R))
+        .top(px(CONTEXT_ARC_CY - CONTEXT_RING_R))
+        .size(px(CONTEXT_RING_R * 2.0))
         .cursor_pointer()
         .tooltip(hint(tooltip))
         .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
             if this.context_hovered != *hovered {
                 this.context_hovered = *hovered;
+                this.context_epoch = this.context_epoch.wrapping_add(1);
                 cx.notify();
             }
         }))
         .on_click(cx.listener(|this, _event, _window, cx| {
             this.compact_context(cx);
         }))
-        .child(context_arc_paint(used, hovered))
+        .child(
+            div()
+                .absolute()
+                .left(px(CONTEXT_RING_R - CONTEXT_ARC_R))
+                .top(px(CONTEXT_RING_R - CONTEXT_ARC_R))
+                .w(px(CONTEXT_ARC_R * 2.0))
+                .h(px(CONTEXT_ARC_R * 2.0))
+                .child(context_arc_paint(used))
+                .with_animation(
+                    ("glass-context-ring", epoch),
+                    Animation::new(motion(420)).with_easing(ease_out_quint()),
+                    move |el, t| {
+                        let expand = context_expand(hovered, epoch, t);
+                        let r = context_radius(expand);
+                        el.left(px(CONTEXT_RING_R - r))
+                            .top(px(CONTEXT_RING_R - r))
+                            .w(px(r * 2.0))
+                            .h(px(r * 2.0))
+                    },
+                ),
+        )
+        .child(
+            // The percentage fades in over the last part of the expansion
+            // (and out first on collapse). It carries no handlers, so clicks
+            // still land on the parent and compact the context.
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(0xFFFFFFF2))
+                .child(format!("{percent}%"))
+                .with_animation(
+                    ("glass-context-label", epoch),
+                    Animation::new(motion(420)).with_easing(ease_out_quint()),
+                    move |el, t| {
+                        let e = context_expand(hovered, epoch, t);
+                        el.opacity(((e - 0.55) / 0.45).clamp(0.0, 1.0))
+                    },
+                ),
+        )
 }
 
-fn context_arc_paint(used: f32, hovered: bool) -> impl IntoElement {
+fn context_arc_paint(used: f32) -> impl IntoElement {
     canvas(
         |_bounds, _window, _cx| (),
         move |bounds, _prepaint, window, _cx| {
+            // The animated wrapper's width is the morph's ground truth:
+            // CONTEXT_ARC_R * 2 collapsed, CONTEXT_RING_R * 2 expanded.
+            let diameter = f32::from(bounds.size.width);
+            let expand = ((diameter - CONTEXT_ARC_R * 2.0)
+                / (CONTEXT_RING_R * 2.0 - CONTEXT_ARC_R * 2.0))
+                .clamp(0.0, 1.0);
             let centre = point(
-                bounds.origin.x + px(CONTEXT_ARC_R),
-                bounds.origin.y + px(CONTEXT_ARC_R),
+                bounds.origin.x + px(diameter / 2.0),
+                bounds.origin.y + px(diameter / 2.0),
             );
-            let radius = px(CONTEXT_ARC_R);
+            let radius = (diameter / 2.0 - CONTEXT_RING_STROKE / 2.0).max(0.0);
+            let radius_px = px(radius);
             let arc_point = |angle: f32| {
                 point(
-                    centre.x + radius * angle.cos(),
-                    centre.y + radius * angle.sin(),
+                    centre.x + radius_px * angle.cos(),
+                    centre.y + radius_px * angle.sin(),
                 )
             };
-            let start = CONTEXT_ARC_START.to_radians();
-            let stroke = px(2.6);
-            // The track is the part of the curl that is still free.
-            let mut track = PathBuilder::stroke(stroke);
-            track.move_to(arc_point(start));
-            track.arc_to(
-                point(radius, radius),
-                px(0.0),
-                false,
-                true,
-                arc_point((CONTEXT_ARC_START + CONTEXT_ARC_SPAN).to_radians()),
-            );
-            if let Ok(path) = track.build() {
-                window.paint_path(
-                    path,
-                    if hovered {
-                        if day() {
-                            rgba(0x3A3A3FFF)
-                        } else {
-                            rgba(0xFFFFFF73)
-                        }
-                    } else if day() {
-                        rgba(0x24262AFF)
-                    } else {
-                        rgba(0xFFFFFF59)
-                    },
-                );
-            }
-            if used > 0.0 {
-                let mut filled = PathBuilder::stroke(stroke);
-                filled.move_to(arc_point(start));
-                filled.arc_to(
-                    point(radius, radius),
+            // A single arc_to with large-arc off draws the short way, so
+            // spans over 180 degrees are split into semicircle segments.
+            let stroke_arc = |builder: &mut PathBuilder, start_deg: f32, span_deg: f32| {
+                let mut cursor = start_deg;
+                let mut remaining = span_deg;
+                let mut first = true;
+                while remaining > 0.0 {
+                    let step = remaining.min(180.0);
+                    if first {
+                        builder.move_to(arc_point(cursor.to_radians()));
+                        first = false;
+                    }
+                    builder.arc_to(
+                        point(radius_px, radius_px),
+                        px(0.0),
+                        false,
+                        true,
+                        arc_point((cursor + step).to_radians()),
+                    );
+                    cursor += step;
+                    remaining -= step;
+                }
+            };
+            // The expanded ring sits on a black disc in both themes (like the
+            // blade itself), so the white track and label read on paper and
+            // on the night canvas alike.
+            if expand > 0.01 {
+                let disc_r = px(diameter / 2.0);
+                let mut disc = PathBuilder::fill();
+                disc.move_to(point(centre.x + disc_r, centre.y));
+                disc.arc_to(
+                    point(disc_r, disc_r),
                     px(0.0),
                     false,
                     true,
-                    arc_point((CONTEXT_ARC_START + CONTEXT_ARC_SPAN * used).to_radians()),
+                    point(centre.x - disc_r, centre.y),
                 );
+                disc.arc_to(
+                    point(disc_r, disc_r),
+                    px(0.0),
+                    false,
+                    true,
+                    point(centre.x + disc_r, centre.y),
+                );
+                disc.close();
+                if let Ok(path) = disc.build() {
+                    window.paint_path(
+                        path,
+                        Rgba {
+                            r: 0.05,
+                            g: 0.05,
+                            b: 0.06,
+                            a: 0.94 * expand,
+                        },
+                    );
+                }
+            }
+            let start = context_start_degrees(expand);
+            // The track is the part of the ring that is still free. It is a
+            // white-alpha stroke in both themes: collapsed it lies on the
+            // black blade, expanded on the black disc.
+            let mut track = PathBuilder::stroke(px(CONTEXT_RING_STROKE));
+            stroke_arc(&mut track, start, context_span_degrees(expand));
+            if let Ok(path) = track.build() {
+                window.paint_path(path, rgba(0xFFFFFF59));
+            }
+            let filled_span = context_filled_degrees(used, expand);
+            if filled_span > 0.0 {
+                let mut filled = PathBuilder::stroke(px(CONTEXT_RING_STROKE));
+                stroke_arc(&mut filled, start, filled_span);
                 if let Ok(path) = filled.build() {
                     window.paint_path(path, brand());
                 }
@@ -9207,6 +9351,51 @@ mod tests {
         assert_eq!(edge_reveal(false, 1, 0.0), 1.0);
         assert!((edge_reveal(true, 2, 0.25) - 0.25).abs() < f32::EPSILON);
         assert!((edge_reveal(false, 2, 0.25) - 0.75).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn context_expand_tracks_hover_and_ignores_pre_animation_epoch() {
+        assert_eq!(context_expand(true, 0, 0.5), 0.0);
+        assert_eq!(context_expand(false, 0, 0.5), 0.0);
+        assert!((context_expand(true, 1, 0.5) - 0.5).abs() < f32::EPSILON);
+        assert!((context_expand(false, 1, 0.25) - 0.75).abs() < f32::EPSILON);
+        assert_eq!(context_expand(true, 1, 1.5), 1.0);
+        assert_eq!(context_expand(false, 1, -0.5), 1.0);
+    }
+
+    #[test]
+    fn context_span_morphs_from_curl_to_full_circle() {
+        assert!((context_span_degrees(0.0) - 126.8).abs() < 0.01);
+        assert!((context_span_degrees(1.0) - 360.0).abs() < f32::EPSILON);
+        assert!((context_span_degrees(0.5) - 243.4).abs() < 0.01);
+        assert!((context_start_degrees(0.0) - (-108.4)).abs() < f32::EPSILON);
+        assert!((context_start_degrees(1.0) - (-90.0)).abs() < f32::EPSILON);
+        assert!((context_radius(0.0) - 15.8).abs() < f32::EPSILON);
+        assert!((context_radius(1.0) - 22.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn context_fill_fraction_is_preserved_through_the_morph() {
+        // Half full collapsed is half full expanded.
+        assert!((context_filled_degrees(0.5, 0.0) - 63.4).abs() < 0.01);
+        assert!((context_filled_degrees(0.5, 1.0) - 180.0).abs() < f32::EPSILON);
+        assert_eq!(context_filled_degrees(0.0, 1.0), 0.0);
+        // Usage over 100% clamps to the full span at any expansion.
+        assert!((context_filled_degrees(1.5, 1.0) - 360.0).abs() < f32::EPSILON);
+        assert!((context_filled_degrees(1.5, 0.0) - 126.8).abs() < 0.01);
+    }
+
+    #[test]
+    fn context_ring_kisses_the_blade_edge() {
+        let outer_edge = CONTEXT_ARC_CX + CONTEXT_RING_R + CONTEXT_RING_STROKE / 2.0;
+        assert!((outer_edge - BLADE_W).abs() < 0.25);
+    }
+
+    #[test]
+    fn context_percent_rounds_and_clamps() {
+        assert_eq!(context_percent(0.0), 0);
+        assert_eq!(context_percent(0.62), 62);
+        assert_eq!(context_percent(1.0), 100);
     }
 
     #[test]

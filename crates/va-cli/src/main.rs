@@ -37,7 +37,7 @@ use render::{queue_lines, role_icon, Palette};
 #[command(
     name = "vibe-assembly",
     version,
-    about = "Vibe Assembly - terminal operations room for the .ai/ workspace contract"
+    about = "Vibe Assembly CLI — terminal operations room for the .ai/ workspace contract"
 )]
 struct Cli {
     /// Workspace root (defaults to searching upward from the current directory)
