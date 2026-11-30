@@ -8,6 +8,7 @@ pub mod local_node;
 pub mod lock;
 pub mod modes;
 pub mod parser;
+pub mod process;
 pub mod prompts;
 pub mod router;
 pub mod router_client;
@@ -28,6 +29,7 @@ pub use parser::{
     parse_active_task, parse_log_entries, parse_state_file, validate_contract, verified_steps,
     ActiveTask, QueueRow, Step, Ticket,
 };
+pub use process::quiet_command;
 pub use prompts::Role;
 pub use router::{fetch_live_assignment, resolve_assignment, RoleAllocation, RouterAssignment};
 pub use router_client::{

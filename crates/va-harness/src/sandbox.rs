@@ -153,6 +153,9 @@ impl SandboxExecutor {
         let start = std::time::Instant::now();
 
         let mut cmd = std::process::Command::new(prog);
+        // Verification commands are captured through pipes and bounded by
+        // the sandbox timeout — never interactive, so never a console.
+        va_core::quiet_command(&mut cmd);
         cmd.arg(arg).arg(command);
         cmd.current_dir(&work_dir);
 

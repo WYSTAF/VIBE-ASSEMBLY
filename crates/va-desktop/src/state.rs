@@ -1552,7 +1552,9 @@ impl WorkbenchState {
         self.show_bottom = true;
         self.bottom_tab = BottomTab::Problems;
         self.status_message = "Running cargo check --workspace…".to_string();
-        let output = Command::new("cargo")
+        let mut command = Command::new("cargo");
+        va_core::quiet_command(&mut command);
+        let output = command
             .args(["check", "--workspace", "--message-format=json"])
             .current_dir(&self.root)
             .output();
@@ -2523,7 +2525,9 @@ fn read_verification_file(root: &Path) -> String {
 }
 
 fn read_git_file(root: &Path, rel: &str) -> Result<String, String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    va_core::quiet_command(&mut command);
+    let output = command
         .arg("-C")
         .arg(root)
         .args(["show", &format!("HEAD:{rel}")])
@@ -2641,6 +2645,7 @@ fn model_choices(root: &Path, current: &str) -> Vec<String> {
 
 fn git_diff(root: &Path, rel_path: &str, commit: bool) -> Vec<DiffLineView> {
     let mut command = Command::new("git");
+    va_core::quiet_command(&mut command);
     command.current_dir(root);
     if commit {
         command.args(["show", "--format=", "--unified=3", "HEAD", "--", rel_path]);

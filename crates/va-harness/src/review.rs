@@ -44,7 +44,10 @@ impl std::error::Error for ReviewError {}
 
 /// Runs git in `repo` and returns stdout.
 fn git(repo: &Path, args: &[&str]) -> Result<String, ReviewError> {
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    // Captured plumbing: never hand it a console window under a GUI parent.
+    va_core::quiet_command(&mut command);
+    let out = command
         .args(args)
         .current_dir(repo)
         .output()
@@ -81,7 +84,9 @@ impl TempIndex {
     }
 
     fn git(&self, args: &[&str]) -> Result<String, ReviewError> {
-        let out = Command::new("git")
+        let mut command = Command::new("git");
+        va_core::quiet_command(&mut command);
+        let out = command
             .args(args)
             .current_dir(&self.repo)
             .env("GIT_INDEX_FILE", &self.path)
@@ -127,7 +132,9 @@ impl Reviewer {
     }
 
     pub fn is_repository(&self) -> bool {
-        Command::new("git")
+        let mut command = Command::new("git");
+        va_core::quiet_command(&mut command);
+        command
             .args(["rev-parse", "--is-inside-work-tree"])
             .current_dir(&self.repo)
             .output()

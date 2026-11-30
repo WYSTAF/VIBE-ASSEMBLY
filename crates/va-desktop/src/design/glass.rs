@@ -873,7 +873,7 @@ fn workspace_name(root: Option<&Path>) -> Option<String> {
 
 fn git_output(root: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new("git");
-    quiet_command(&mut command);
+    va_core::quiet_command(&mut command);
     let output = command
         .arg("-C")
         .arg(root)
@@ -887,15 +887,6 @@ fn git_output(root: &Path, args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn quiet_command(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // Every probe would otherwise flash a console window.
-        command.creation_flags(0x0800_0000);
-    }
 }
 
 /// Walks up from the workspace, the launch directory, and the executable so
@@ -1048,7 +1039,7 @@ fn open_external(url: &str) {
     #[cfg(windows)]
     {
         let mut command = Command::new("rundll32");
-        quiet_command(&mut command);
+        va_core::quiet_command(&mut command);
         let _ = command.args(["url.dll,FileProtocolHandler", url]).spawn();
     }
     #[cfg(not(windows))]
@@ -1066,7 +1057,7 @@ fn open_external(url: &str) {
 /// an already-current branch is reported as such.
 fn push_repo_blocking(root: &Path, has_upstream: bool) -> Result<bool, String> {
     let mut command = Command::new("git");
-    quiet_command(&mut command);
+    va_core::quiet_command(&mut command);
     command.arg("-C").arg(root);
     if has_upstream {
         command.args(["push", "--porcelain"]);
