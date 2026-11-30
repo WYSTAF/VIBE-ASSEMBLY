@@ -748,6 +748,16 @@ impl RepoSnapshot {
     }
 }
 
+/// The workspace folder name for the status bar: the checkout root's final
+/// path component. `None` when no repository is linked (or the root is a
+/// filesystem root with no name), so the bar stays quiet instead of
+/// inventing a label.
+fn workspace_name(root: Option<&Path>) -> Option<String> {
+    root.and_then(|root| root.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+}
+
 fn git_output(root: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new("git");
     quiet_command(&mut command);
@@ -3992,6 +4002,7 @@ impl Render for GlassPreview {
         let provider_focus = self.provider_focus.clone();
         let session_map = self.session_map;
         let web_search = self.web_search;
+        let workspace = workspace_name(self.repo.root.as_deref());
         let attachments = self.attachments.clone();
         let chat = self.active_thread().clone();
         let context_used = self.context_used(chat.files);
@@ -4207,6 +4218,7 @@ impl Render for GlassPreview {
                 mode,
                 nav_pinned,
                 chat.files,
+                workspace.as_deref(),
                 self.repo.branch.as_deref(),
                 self.repo.loading,
                 self.live.as_ref().and_then(|l| l.last_tok_per_sec),
@@ -9126,6 +9138,7 @@ fn status_bar(
     mode: ExecutionMode,
     pinned: bool,
     files: usize,
+    workspace: Option<&str>,
     branch: Option<&str>,
     repo_loading: bool,
     tok_per_sec: Option<f32>,
@@ -9177,6 +9190,9 @@ fn status_bar(
                         tok_per_sec.unwrap_or(0.0)
                     ))),
             )
+        })
+        .when_some(workspace, |bar, workspace| {
+            bar.child(workspace_chip(workspace))
         })
         .child(branch_chip(branch, repo_loading, cx))
         .child(separator())
@@ -9248,6 +9264,23 @@ fn status_bar(
         } else {
             "Panel auto-hides"
         }))
+}
+
+fn workspace_chip(name: &str) -> Stateful<Div> {
+    div()
+        .id("status-workspace")
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(20.0))
+        .px(px(7.0))
+        .rounded(px(6.0))
+        .bg(tint(0x0A))
+        .border_1()
+        .border_color(panel_border_soft())
+        .tooltip(hint("Workspace folder"))
+        .child(icon("folder", 11.0, ink_muted()))
+        .child(div().text_color(ink_soft()).child(ellipsize(name, 18)))
 }
 
 fn branch_chip(
@@ -11670,6 +11703,24 @@ mod tests {
         assert_eq!(MODEL_PILL_W, 248.0);
         assert_eq!(MODEL_PILL_W_COMPACT, 168.0);
         assert!(MODEL_PILL_W_COMPACT < MODEL_PILL_W);
+    }
+
+    #[test]
+    fn workspace_name_is_the_checkout_folder() {
+        // The status bar's workspace chip names the folder the checkout
+        // lives in, matching the folder a file manager would show.
+        assert_eq!(
+            workspace_name(Some(Path::new("/home/dev/Vibe_Assembly"))),
+            Some("Vibe_Assembly".to_string())
+        );
+        assert_eq!(
+            workspace_name(Some(Path::new("projects/Only Shots/"))),
+            Some("Only Shots".to_string())
+        );
+        // No linked repository (or a nameless filesystem root) shows no
+        // chip at all rather than a placeholder label.
+        assert_eq!(workspace_name(None), None);
+        assert_eq!(workspace_name(Some(Path::new("/"))), None);
     }
 
     #[test]
