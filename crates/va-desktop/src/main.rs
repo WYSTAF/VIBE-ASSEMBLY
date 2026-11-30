@@ -4,6 +4,12 @@
 //! session DAG, compiler diagnostics, and the eight harness surfaces. It uses
 //! GPUI directly: no web view, no npm runtime, no Electron shell.
 
+// Release builds are a GUI application: on Windows they link the GUI
+// subsystem, so no console window opens beside the workbench. Debug builds
+// keep the console subsystem so logs, panics, and the `--help` / `--version`
+// early exits stay visible while developing.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod assistant_panel;
 mod bottom_drawer;
 mod branding;
