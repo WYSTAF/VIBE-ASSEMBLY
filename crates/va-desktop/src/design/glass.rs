@@ -4581,7 +4581,19 @@ fn search_overlay(state: SearchState, cx: &mut Context<GlassPreview>) -> impl In
                         .child(keycap("Esc")),
                 )
                 .when(shown > 0, |this| this.child(search_group_label(label)))
-                .children(rows)
+                .when(shown > 0, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            // Result rows use the chat rows' tinted,
+                            // bordered recipe; as direct children of the
+                            // panel they stacked flush, so the active row's
+                            // fill touched its neighbours.
+                            .gap(px(2.0))
+                            .children(rows),
+                    )
+                })
                 .when(shown == 0, |this| this.child(search_empty(&query)))
                 .child(div().h(px(6.0)))
                 .child(
@@ -4938,6 +4950,7 @@ fn chat_row(chat: &ChatThread, active: bool, cx: &mut Context<GlassPreview>) -> 
                 )
                 .child(
                     div()
+                        .truncate()
                         .text_size(px(10.5))
                         .text_color(ink_muted())
                         .child(meta),
@@ -8125,6 +8138,7 @@ fn file_change_row(
                 .min_w_0()
                 .child(
                     div()
+                        .truncate()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ink())
