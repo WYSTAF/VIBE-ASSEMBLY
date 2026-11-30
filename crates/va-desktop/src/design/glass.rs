@@ -25,6 +25,7 @@ use gpui::{
 };
 use va_core::local_node::LocalNodeStatus;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
+use va_core::router_client::GatewayModel;
 use va_core::state::Workspace;
 
 use crate::branding;
@@ -1570,6 +1571,17 @@ struct ModelChoice {
     declared_levels: Option<Vec<ThinkingLevel>>,
     /// Preset a custom model was created from; drives its list icon.
     preset: Option<String>,
+    /// Effort levels the Router reported for this model, parsed fail-closed
+    /// (`parse_router_levels`). `Some` wins over the built-in table in
+    /// `ladder_for_choice`; `Some` with no entries means the Router states
+    /// the model takes no explicit effort.
+    router_levels: Option<Vec<ThinkingLevel>>,
+    /// A combo's member model ids, when the Router listed them.
+    members: Option<Vec<String>>,
+    /// For a combo with known members: the intersection of the members'
+    /// ladders, resolved when the catalogue was built (a member need not be
+    /// a catalogue row itself, so this cannot be recomputed at render).
+    combo_ladder: Option<Vec<ThinkingLevel>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1662,18 +1674,27 @@ fn effective_thinking(model_id: &str, level: ThinkingLevel) -> (ThinkingLevel, b
 /// The thinking levels the slider offers for one catalogue row, in ladder
 /// order. Auto is never a step — it lives on the orb beside the slider.
 ///
-/// This is the one place the menu asks what a model supports, in precedence
-/// order: a custom provider's user-declared levels win outright (the owner
-/// stated what their model takes); Router combos route each request across
-/// unknown member models, so they get the conservative trio every reasoning
-/// model honours; single models defer to the per-model ladder in va-core.
-/// When the Router one day exposes per-model effort capability, it plugs
-/// in here — between the declared levels and the built-in table.
+/// This is the one place the menu asks what a model supports. Precedence,
+/// highest first: (1) a custom provider's user-declared levels (the owner
+/// stated what their model takes); (2) the Router's own `effort_levels`
+/// for the model; (3) for a combo whose members the Router listed, the
+/// intersection of the members' ladders (each member resolved Router-data
+/// first, built-in table second); (4) a combo with unknown members gets
+/// the conservative trio every reasoning model honours; (5) single models
+/// defer to the per-model ladder in va-core. Whatever the ladder claims,
+/// `ReasoningEffort::resolve_for_model` stays the wire-time fail-closed
+/// net at request time.
 fn ladder_for_choice(choice: &ModelChoice) -> Vec<ThinkingLevel> {
     if let Some(declared) = &choice.declared_levels {
         return declared.clone();
     }
+    if let Some(levels) = &choice.router_levels {
+        return levels.clone();
+    }
     if choice.combo {
+        if let Some(ladder) = &choice.combo_ladder {
+            return ladder.clone();
+        }
         return vec![
             ThinkingLevel::Fast,
             ThinkingLevel::Balanced,
@@ -1818,6 +1839,9 @@ fn fallback_models() -> Vec<ModelChoice> {
         custom: false,
         declared_levels: None,
         preset: None,
+        router_levels: None,
+        members: None,
+        combo_ladder: None,
     })
     .collect()
 }
@@ -1847,9 +1871,59 @@ fn model_blurb(id: &str) -> &'static str {
     }
 }
 
-fn combo_choice(id: &str, label: &str, blurb: &str) -> ModelChoice {
+/// Parse the Router's effort strings fail-closed: unknown names are
+/// dropped, duplicates collapse, Auto is not a rung, and the result is in
+/// ladder order whatever order the Router used.
+fn parse_router_levels(raw: &[String]) -> Vec<ThinkingLevel> {
+    let mut levels: Vec<ThinkingLevel> = raw
+        .iter()
+        .filter_map(|name| name.parse::<ReasoningEffort>().ok())
+        .filter(|effort| *effort != ReasoningEffort::Auto)
+        .map(ThinkingLevel::from_effort)
+        .collect();
+    levels.sort_by_key(|level| {
+        ThinkingLevel::ALL
+            .iter()
+            .position(|rung| rung == level)
+            .unwrap_or(usize::MAX)
+    });
+    levels.dedup();
+    levels
+}
+
+/// The rungs EVERY member ladder offers, in ladder order: a combo may only
+/// promise a level all of its routed members honour, so one member with an
+/// empty ladder empties the intersection.
+fn intersect_ladders(ladders: &[Vec<ThinkingLevel>]) -> Vec<ThinkingLevel> {
+    ThinkingLevel::ALL
+        .into_iter()
+        .filter(|level| *level != ThinkingLevel::Auto)
+        .filter(|level| ladders.iter().all(|ladder| ladder.contains(level)))
+        .collect()
+}
+
+fn gateway_combo(
+    model: GatewayModel,
+    label: &str,
+    blurb: &str,
+    member_ladder: &dyn Fn(&str) -> Vec<ThinkingLevel>,
+) -> ModelChoice {
+    // The member intersection is resolved here, while the whole gateway
+    // catalogue is in hand; members need not be catalogue rows themselves.
+    let combo_ladder = model
+        .members
+        .as_ref()
+        .filter(|members| !members.is_empty())
+        .map(|members| {
+            intersect_ladders(
+                &members
+                    .iter()
+                    .map(|id| member_ladder(id))
+                    .collect::<Vec<_>>(),
+            )
+        });
     ModelChoice {
-        id: id.to_string(),
+        id: model.id.clone(),
         label: label.to_string(),
         blurb: blurb.to_string(),
         combo: true,
@@ -1859,35 +1933,76 @@ fn combo_choice(id: &str, label: &str, blurb: &str) -> ModelChoice {
         custom: false,
         declared_levels: None,
         preset: None,
+        router_levels: model
+            .effort_levels
+            .as_ref()
+            .map(|levels| parse_router_levels(levels)),
+        members: model.members,
+        combo_ladder,
     }
 }
 
 /// Combos sit first, with the router's `va_` routing prefix stripped; direct
 /// models follow, sorted by id. Duplicate ids keep the first catalogue entry.
-fn catalog_from_ids(ids: Vec<String>) -> Vec<ModelChoice> {
+fn catalog_from_gateway(models: Vec<GatewayModel>) -> Vec<ModelChoice> {
     let mut seen = HashSet::new();
-    let ids: Vec<String> = ids
+    let models: Vec<GatewayModel> = models
         .into_iter()
-        .filter(|id| seen.insert(id.clone()))
+        .filter(|model| seen.insert(model.id.clone()))
         .collect();
+    // The ladder one member id resolves to when a combo's intersection is
+    // computed: the Router's statement about that member first, the
+    // built-in per-model table when the Router states nothing (including
+    // for members that are not catalogue rows themselves).
+    let member_ladders: HashMap<String, Vec<ThinkingLevel>> = models
+        .iter()
+        .map(|model| {
+            let ladder = match model.effort_levels.as_ref() {
+                Some(levels) => parse_router_levels(levels),
+                None => ReasoningEffort::supported_ladder(&model.id)
+                    .into_iter()
+                    .map(ThinkingLevel::from_effort)
+                    .collect(),
+            };
+            (model.id.clone(), ladder)
+        })
+        .collect();
+    let member_ladder = |id: &str| -> Vec<ThinkingLevel> {
+        member_ladders.get(id).cloned().unwrap_or_else(|| {
+            ReasoningEffort::supported_ladder(id)
+                .into_iter()
+                .map(ThinkingLevel::from_effort)
+                .collect()
+        })
+    };
     let mut combos = Vec::new();
     let mut direct = Vec::new();
-    for id in ids {
-        match id.as_str() {
-            "daily-free" => combos.push(combo_choice(
-                &id,
+    for model in models {
+        match model.id.as_str() {
+            "daily-free" => combos.push(gateway_combo(
+                model,
                 "Daily Free",
                 "$0 · router daily-free chain",
+                &member_ladder,
             )),
-            "free" => combos.push(combo_choice(&id, "Daily Free", "$0 · router free alias")),
-            _ if id.starts_with("va_") => {
-                let label = id.trim_start_matches("va_");
-                combos.push(combo_choice(&id, label, "Router combo"));
+            "free" => combos.push(gateway_combo(
+                model,
+                "Daily Free",
+                "$0 · router free alias",
+                &member_ladder,
+            )),
+            _ if model.id.starts_with("va_") => {
+                let label = model.id.trim_start_matches("va_").to_string();
+                combos.push(gateway_combo(model, &label, "Router combo", &member_ladder));
             }
             _ => direct.push(ModelChoice {
-                label: id.clone(),
-                blurb: model_blurb(&id).to_string(),
-                id,
+                label: model.id.clone(),
+                blurb: model_blurb(&model.id).to_string(),
+                router_levels: model
+                    .effort_levels
+                    .as_ref()
+                    .map(|levels| parse_router_levels(levels)),
+                id: model.id,
                 combo: false,
                 local: false,
                 backend: None,
@@ -1895,6 +2010,8 @@ fn catalog_from_ids(ids: Vec<String>) -> Vec<ModelChoice> {
                 custom: false,
                 declared_levels: None,
                 preset: None,
+                members: None,
+                combo_ladder: None,
             }),
         }
     }
@@ -1902,6 +2019,20 @@ fn catalog_from_ids(ids: Vec<String>) -> Vec<ModelChoice> {
     direct.sort_by(|a, b| a.label.cmp(&b.label));
     combos.extend(direct);
     combos
+}
+
+/// The catalogue for callers that only have bare model ids (no Router
+/// capability data): every entry is capability-unknown.
+fn catalog_from_ids(ids: Vec<String>) -> Vec<ModelChoice> {
+    catalog_from_gateway(
+        ids.into_iter()
+            .map(|id| GatewayModel {
+                id,
+                effort_levels: None,
+                members: None,
+            })
+            .collect(),
+    )
 }
 
 /// Display badge for a local node's backend; LAN workers badge as `LAN`.
@@ -1921,12 +2052,12 @@ fn backend_badge(backend: Option<&str>, lan: bool) -> Option<String> {
 /// Pocket Workers into one deduplicated menu. Router entries win on id
 /// collisions; local models keep their direct endpoint and $0 blurb.
 fn merge_model_catalog(
-    router: Result<Vec<String>, String>,
+    router: Result<Vec<GatewayModel>, String>,
     local: Option<LocalNodeStatus>,
     workers: Vec<LocalNodeStatus>,
 ) -> Vec<ModelChoice> {
     let mut models = match router {
-        Ok(ids) => catalog_from_ids(ids),
+        Ok(gateway) => catalog_from_gateway(gateway),
         Err(_) => Vec::new(),
     };
     let push_local = |node: &LocalNodeStatus, models: &mut Vec<ModelChoice>| {
@@ -1951,6 +2082,9 @@ fn merge_model_catalog(
                 custom: false,
                 declared_levels: None,
                 preset: None,
+                router_levels: None,
+                members: None,
+                combo_ladder: None,
             });
         }
     };
@@ -2008,6 +2142,9 @@ fn custom_choice(provider: &CustomProvider) -> ModelChoice {
         custom: true,
         declared_levels: Some(provider.levels.clone()),
         preset: provider.preset.clone(),
+        router_levels: None,
+        members: None,
+        combo_ladder: None,
     }
 }
 
@@ -2745,7 +2882,7 @@ impl GlassPreview {
             let fetched = cx
                 .background_executor()
                 .spawn(async {
-                    let router = va_core::router_client::fetch_v1_models_default(900);
+                    let router = va_core::router_client::fetch_v1_models_detailed_default(900);
                     let (host, port) = va_core::local_node::local_endpoint();
                     let local = va_core::local_node::probe_vibe_local(&host, port, 400);
                     let workers = va_core::local_node::discover_lan_workers(
@@ -2764,7 +2901,7 @@ impl GlassPreview {
     fn apply_discovered_models(
         &mut self,
         fetched: (
-            Result<Vec<String>, String>,
+            Result<Vec<GatewayModel>, String>,
             Option<LocalNodeStatus>,
             Vec<LocalNodeStatus>,
         ),
@@ -10824,9 +10961,9 @@ mod tests {
     fn local_and_lan_models_merge_without_duplicates() {
         let merged = merge_model_catalog(
             Ok(vec![
-                "va_auto-combo".to_string(),
-                "qwen3-8b".to_string(),
-                "claude-sonnet-4.6".to_string(),
+                gateway("va_auto-combo"),
+                gateway("qwen3-8b"),
+                gateway("claude-sonnet-4.6"),
             ]),
             Some(local_node(
                 &["qwen3-8b", "phi-4"],
@@ -11018,6 +11155,14 @@ mod tests {
         );
     }
 
+    fn gateway(id: &str) -> GatewayModel {
+        GatewayModel {
+            id: id.to_string(),
+            effort_levels: None,
+            members: None,
+        }
+    }
+
     fn choice(id: &str, combo: bool) -> ModelChoice {
         ModelChoice {
             id: id.to_string(),
@@ -11030,6 +11175,9 @@ mod tests {
             custom: false,
             declared_levels: None,
             preset: None,
+            router_levels: None,
+            members: None,
+            combo_ladder: None,
         }
     }
 
@@ -11270,6 +11418,126 @@ mod tests {
         // One bullet is three bytes; the caret lands after the third one.
         assert_eq!(display.range(&shown), 0..9);
         assert!(!shown.contains("sk-test"), "the real key never renders");
+    }
+
+    #[test]
+    fn router_levels_parse_fail_closed() {
+        use ThinkingLevel::{Fast, Max};
+        // Unknown names and Auto are dropped, duplicates collapse, and the
+        // result is in ladder order whatever the Router sent.
+        assert_eq!(
+            parse_router_levels(&[
+                "xhigh".to_string(),
+                "bogus".to_string(),
+                "low".to_string(),
+                "auto".to_string(),
+                "low".to_string(),
+            ]),
+            vec![Fast, Max]
+        );
+        assert!(parse_router_levels(&[]).is_empty());
+    }
+
+    #[test]
+    fn router_capability_wins_over_the_builtin_table() {
+        use ThinkingLevel::{Fast, Max, Minimal};
+        // The Router's statement replaces the built-in ladder outright.
+        let mut sonnet = choice("claude-sonnet-4.6", false);
+        sonnet.router_levels = Some(vec![Max]);
+        assert_eq!(ladder_for_choice(&sonnet), vec![Max]);
+        // Some([]) is a statement too: no explicit effort, even for GPT-5.
+        let mut gpt = choice("gpt-5.5", false);
+        gpt.router_levels = Some(vec![]);
+        assert!(ladder_for_choice(&gpt).is_empty());
+        // A custom provider's declaration still outranks Router data.
+        let mut custom = choice("gpt-5.5", false);
+        custom.declared_levels = Some(vec![Minimal]);
+        custom.router_levels = Some(vec![Fast]);
+        assert_eq!(ladder_for_choice(&custom), vec![Minimal]);
+    }
+
+    #[test]
+    fn combo_ladder_intersects_member_ladders() {
+        use ThinkingLevel::{Balanced, Deep, Fast};
+        let catalog = catalog_from_gateway(vec![
+            GatewayModel {
+                id: "va_mix".to_string(),
+                effort_levels: None,
+                members: Some(vec!["model-a".to_string(), "model-b".to_string()]),
+            },
+            GatewayModel {
+                id: "model-a".to_string(),
+                effort_levels: Some(vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                ]),
+                members: None,
+            },
+            GatewayModel {
+                id: "model-b".to_string(),
+                effort_levels: Some(vec!["low".to_string(), "high".to_string()]),
+                members: None,
+            },
+        ]);
+        let combo = catalog.iter().find(|c| c.id == "va_mix").unwrap();
+        assert_eq!(combo.members.as_ref().unwrap().len(), 2);
+        // Only the rungs both members honour survive.
+        assert_eq!(ladder_for_choice(combo), vec![Fast, Deep]);
+
+        // One no-effort member empties the whole combo ladder.
+        let catalog = catalog_from_gateway(vec![
+            GatewayModel {
+                id: "va_mix".to_string(),
+                effort_levels: None,
+                members: Some(vec!["model-a".to_string(), "fast-one".to_string()]),
+            },
+            GatewayModel {
+                id: "model-a".to_string(),
+                effort_levels: Some(vec!["low".to_string()]),
+                members: None,
+            },
+            GatewayModel {
+                id: "fast-one".to_string(),
+                effort_levels: Some(vec![]),
+                members: None,
+            },
+        ]);
+        let combo = catalog.iter().find(|c| c.id == "va_mix").unwrap();
+        assert!(ladder_for_choice(combo).is_empty());
+
+        // A member missing from the catalogue falls back to the built-in
+        // table (haiku class: no levels), which also empties the combo.
+        let catalog = catalog_from_gateway(vec![GatewayModel {
+            id: "va_mix".to_string(),
+            effort_levels: None,
+            members: Some(vec!["claude-haiku-4.5".to_string()]),
+        }]);
+        let combo = catalog.iter().find(|c| c.id == "va_mix").unwrap();
+        assert!(ladder_for_choice(combo).is_empty());
+
+        // Unknown members keep the conservative trio; a combo with no
+        // member data at all does the same.
+        let catalog = catalog_from_gateway(vec![GatewayModel {
+            id: "va_mix".to_string(),
+            effort_levels: None,
+            members: Some(vec!["some-unknown-model".to_string()]),
+        }]);
+        let combo = catalog.iter().find(|c| c.id == "va_mix").unwrap();
+        assert_eq!(ladder_for_choice(combo), vec![Fast, Balanced, Deep]);
+        assert_eq!(
+            ladder_for_choice(&choice("va_mix", true)),
+            vec![Fast, Balanced, Deep]
+        );
+
+        // The Router stating the combo's own levels beats the intersection.
+        let catalog = catalog_from_gateway(vec![GatewayModel {
+            id: "va_mix".to_string(),
+            effort_levels: Some(vec!["medium".to_string()]),
+            members: Some(vec!["claude-haiku-4.5".to_string()]),
+        }]);
+        let combo = catalog.iter().find(|c| c.id == "va_mix").unwrap();
+        assert_eq!(ladder_for_choice(combo), vec![Balanced]);
     }
 
     #[test]

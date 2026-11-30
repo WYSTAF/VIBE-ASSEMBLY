@@ -714,38 +714,80 @@ fn extract_telemetry(headers: &BTreeMap<String, String>) -> RouterTelemetry {
     }
 }
 
-/// Parse OpenAI-compatible /v1/models response body.
-pub fn parse_v1_models(body: &str) -> Result<Vec<String>, String> {
+/// One model entry from the gateway's /v1/models, with the Router's
+/// optional capability annotations preserved. `effort_levels` is `None`
+/// when the Router omits the key (capability unknown) and `Some` with no
+/// entries when the Router states the model takes NO explicit effort;
+/// `members` carries a combo's member model ids when the Router lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayModel {
+    pub id: String,
+    pub effort_levels: Option<Vec<String>>,
+    pub members: Option<Vec<String>>,
+}
+
+fn gateway_model(item: &serde_json::Value, id: String) -> GatewayModel {
+    // A present-but-non-array annotation is malformed; treat it as omitted
+    // (unknown) rather than as an empty capability statement.
+    let strings = |key: &str| {
+        item.get(key).and_then(|v| v.as_array()).map(|entries| {
+            entries
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+    };
+    GatewayModel {
+        id,
+        effort_levels: strings("effort_levels"),
+        members: strings("models"),
+    }
+}
+
+/// Parse OpenAI-compatible /v1/models response body, keeping the Router's
+/// per-model capability annotations (`effort_levels`, combo `models`).
+pub fn parse_v1_models_detailed(body: &str) -> Result<Vec<GatewayModel>, String> {
     let raw = body.trim();
     if raw.is_empty() {
         return Err("empty body in /v1/models".to_string());
     }
     let json: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid JSON in /v1/models: {e}"))?;
-    let mut model_ids = Vec::new();
+    let mut models = Vec::new();
 
     if let Some(data) = json.get("data").and_then(|v| v.as_array()) {
         for item in data {
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                model_ids.push(id.to_string());
+                models.push(gateway_model(item, id.to_string()));
             }
         }
-    } else if let Some(models) = json.get("models").and_then(|v| v.as_array()) {
-        for item in models {
-            if let Some(id) = item
-                .as_str()
-                .or_else(|| item.get("name").and_then(|v| v.as_str()))
-            {
-                model_ids.push(id.to_string());
+    } else if let Some(entries) = json.get("models").and_then(|v| v.as_array()) {
+        for item in entries {
+            if let Some(id) = item.as_str() {
+                models.push(GatewayModel {
+                    id: id.to_string(),
+                    effort_levels: None,
+                    members: None,
+                });
+            } else if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                models.push(gateway_model(item, name.to_string()));
             }
         }
     }
 
-    if model_ids.is_empty() {
+    if models.is_empty() {
         return Err("no models found in /v1/models response".to_string());
     }
 
-    Ok(model_ids)
+    Ok(models)
+}
+
+/// Parse OpenAI-compatible /v1/models response body into bare model ids.
+pub fn parse_v1_models(body: &str) -> Result<Vec<String>, String> {
+    Ok(parse_v1_models_detailed(body)?
+        .into_iter()
+        .map(|model| model.id)
+        .collect())
 }
 
 /// Construct a live RouterAssignment covering all 6 roles from a model list using knowledge auto-combo.
@@ -912,12 +954,7 @@ pub fn router_endpoint() -> (String, u16, String) {
     (host, port, path)
 }
 
-/// Fetch the model catalogue from the configured gateway (`GET /v1/models`).
-///
-/// Router combos are exposed by the gateway with a `va_` name prefix; the
-/// caller decides how to present them. A short timeout keeps a cold launch
-/// responsive when no gateway is running.
-pub fn fetch_v1_models_default(timeout_ms: u64) -> Result<Vec<String>, String> {
+fn fetch_v1_models_body(timeout_ms: u64) -> Result<String, String> {
     let (host, port, _) = router_endpoint();
     let timeout = Duration::from_millis(timeout_ms);
     let (status, _headers, body) = http_get(
@@ -931,7 +968,22 @@ pub fn fetch_v1_models_default(timeout_ms: u64) -> Result<Vec<String>, String> {
     if !(200..300).contains(&status) {
         return Err(format!("/v1/models returned HTTP {status}"));
     }
-    parse_v1_models(&body)
+    Ok(body)
+}
+
+/// Fetch the model catalogue from the configured gateway (`GET /v1/models`).
+///
+/// Router combos are exposed by the gateway with a `va_` name prefix; the
+/// caller decides how to present them. A short timeout keeps a cold launch
+/// responsive when no gateway is running.
+pub fn fetch_v1_models_default(timeout_ms: u64) -> Result<Vec<String>, String> {
+    parse_v1_models(&fetch_v1_models_body(timeout_ms)?)
+}
+
+/// Fetch the model catalogue with the Router's capability annotations
+/// (`effort_levels`, combo `models`) preserved; see `GatewayModel`.
+pub fn fetch_v1_models_detailed_default(timeout_ms: u64) -> Result<Vec<GatewayModel>, String> {
+    parse_v1_models_detailed(&fetch_v1_models_body(timeout_ms)?)
 }
 
 /// Chat completion against the configured default gateway.
@@ -1059,6 +1111,77 @@ mod tests {
         assert!(roles.contains(&"judge"));
         assert!(roles.contains(&"chat"));
         assert!(roles.contains(&"hermes"));
+    }
+
+    #[test]
+    fn detailed_models_parse_keeps_router_capability_annotations() {
+        let body = r#"{
+            "data": [
+                {"id": "gpt-5.5", "effort_levels": ["minimal", "low", "medium", "high", "xhigh"]},
+                {"id": "claude-haiku-4.5", "effort_levels": []},
+                {"id": "mystery-model"},
+                {"id": "va_auto-combo", "models": ["gpt-5.5", "claude-haiku-4.5"]}
+            ]
+        }"#;
+        let models = parse_v1_models_detailed(body).unwrap();
+        assert_eq!(models.len(), 4);
+        assert_eq!(
+            models[0].effort_levels,
+            Some(vec![
+                "minimal".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string()
+            ])
+        );
+        // An empty array is a statement (no explicit effort), not unknown.
+        assert_eq!(models[1].effort_levels, Some(Vec::new()));
+        // An omitted key stays unknown.
+        assert_eq!(models[2].effort_levels, None);
+        assert_eq!(models[2].members, None);
+        assert_eq!(
+            models[3].members,
+            Some(vec!["gpt-5.5".to_string(), "claude-haiku-4.5".to_string()])
+        );
+        // The flat API still returns the same ids in the same order.
+        assert_eq!(
+            parse_v1_models(body).unwrap(),
+            vec![
+                "gpt-5.5",
+                "claude-haiku-4.5",
+                "mystery-model",
+                "va_auto-combo"
+            ]
+        );
+    }
+
+    #[test]
+    fn detailed_models_parse_tolerates_legacy_shapes() {
+        // The bare-string fallback shape carries no annotations.
+        let models =
+            parse_v1_models_detailed(r#"{"models": ["a-model", {"name": "b-model"}]}"#).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].effort_levels, None);
+        assert_eq!(models[1].id, "b-model");
+        // A malformed (non-array) annotation reads as unknown, not empty.
+        let models = parse_v1_models_detailed(
+            r#"{"data": [{"id": "x", "effort_levels": "high", "models": "y"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models[0].effort_levels, None);
+        assert_eq!(models[0].members, None);
+        // Non-string entries inside an annotation array are dropped.
+        let models = parse_v1_models_detailed(
+            r#"{"data": [{"id": "x", "effort_levels": ["low", 3, "high"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            models[0].effort_levels,
+            Some(vec!["low".to_string(), "high".to_string()])
+        );
+        assert!(parse_v1_models_detailed("").is_err());
+        assert!(parse_v1_models_detailed(r#"{"data": []}"#).is_err());
     }
 
     #[test]
