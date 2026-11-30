@@ -1745,6 +1745,11 @@ struct ModelChoice {
     /// ladders, resolved when the catalogue was built (a member need not be
     /// a catalogue row itself, so this cannot be recomputed at render).
     combo_ladder: Option<Vec<ThinkingLevel>>,
+    /// The custom provider that contributed this row, identified by its
+    /// own model id: set on the provider's manually typed row and on every
+    /// model discovery found on its endpoint. Drives the key/wire lookup
+    /// at send time and provider removal; `None` for catalogue rows.
+    provider_id: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2012,6 +2017,7 @@ fn fallback_models() -> Vec<ModelChoice> {
         preset: None,
         router_levels: None,
         combo_ladder: None,
+        provider_id: None,
     })
     .collect()
 }
@@ -2108,6 +2114,7 @@ fn gateway_combo(
             .as_ref()
             .map(|levels| parse_router_levels(levels)),
         combo_ladder,
+        provider_id: None,
     }
 }
 
@@ -2180,6 +2187,7 @@ fn catalog_from_gateway(models: Vec<GatewayModel>) -> Vec<ModelChoice> {
                 declared_levels: None,
                 preset: None,
                 combo_ladder: None,
+                provider_id: None,
             }),
         }
     }
@@ -2255,6 +2263,7 @@ fn merge_model_catalog(
                 preset: None,
                 router_levels: None,
                 combo_ladder: None,
+                provider_id: None,
             });
         }
     };
@@ -2318,6 +2327,7 @@ fn custom_choice(provider: &CustomProvider) -> ModelChoice {
         preset: provider.preset.clone(),
         router_levels: None,
         combo_ladder: None,
+        provider_id: Some(provider.model_id.clone()),
     }
 }
 
@@ -2330,6 +2340,76 @@ fn merge_custom_providers(models: &mut Vec<ModelChoice>, providers: &[CustomProv
             continue;
         }
         models.push(custom_choice(provider));
+    }
+}
+
+/// One custom provider's discovered model list: the answer of its
+/// endpoint's `GET /models`, held for the session only. Discovered models
+/// are live data — they are never written to the preferences file; the
+/// provider definition is all that persists.
+struct ProviderDiscovery {
+    /// The owning provider's model id (its menu identity).
+    provider_id: String,
+    models: Vec<GatewayModel>,
+}
+
+/// Menu rows one provider may contribute from discovery before the rest
+/// are dropped — a local server can host hundreds of files, and the menu
+/// is not a file browser.
+const PROVIDER_DISCOVERY_CAP: usize = 100;
+
+/// The menu row for one model discovered on a provider's endpoint: a
+/// direct choice on the provider's base URL, under the provider's
+/// declared ladder, honouring any effort annotation the endpoint itself
+/// returned.
+fn discovered_choice(provider: &CustomProvider, model: &GatewayModel) -> ModelChoice {
+    ModelChoice {
+        id: model.id.clone(),
+        label: format!("{} · {}", provider.name, model.id),
+        blurb: provider.base_url.clone(),
+        combo: false,
+        local: false,
+        backend: None,
+        endpoint: Some(provider.base_url.clone()),
+        custom: true,
+        declared_levels: Some(provider.levels.clone()),
+        preset: provider.preset.clone(),
+        router_levels: model
+            .effort_levels
+            .as_ref()
+            .map(|levels| parse_router_levels(levels)),
+        combo_ladder: None,
+        provider_id: Some(provider.model_id.clone()),
+    }
+}
+
+/// Append each provider's discovered models to a catalogue, after the
+/// providers' own rows: ids already listed (gateway, local, the manually
+/// typed row, or an earlier provider's discovery) win and are skipped,
+/// and each provider contributes at most `PROVIDER_DISCOVERY_CAP` rows.
+fn merge_discovered_models(
+    models: &mut Vec<ModelChoice>,
+    providers: &[CustomProvider],
+    discovery: &[ProviderDiscovery],
+) {
+    for provider in providers {
+        let Some(entry) = discovery
+            .iter()
+            .find(|entry| entry.provider_id == provider.model_id)
+        else {
+            continue;
+        };
+        let mut added = 0;
+        for model in &entry.models {
+            if added >= PROVIDER_DISCOVERY_CAP {
+                break;
+            }
+            if models.iter().any(|choice| choice.id == model.id) {
+                continue;
+            }
+            models.push(discovered_choice(provider, model));
+            added += 1;
+        }
     }
 }
 
@@ -3338,6 +3418,13 @@ pub struct GlassPreview {
     thinking_from: Option<usize>,
     model_menu: bool,
     custom_providers: Vec<CustomProvider>,
+    /// Session-level model lists discovered from custom providers'
+    /// endpoints; never persisted (see `ProviderDiscovery`).
+    provider_discovery: Vec<ProviderDiscovery>,
+    /// Providers a discovery fetch was already attempted for this session,
+    /// so selecting a row doesn't refetch on every click. Saving a
+    /// provider always forces a fresh attempt.
+    discovery_attempted: HashSet<String>,
     provider_form: ProviderForm,
     provider_editing: bool,
     provider_active: usize,
@@ -3473,6 +3560,8 @@ impl GlassPreview {
             thinking_from: None,
             model_menu: false,
             custom_providers,
+            provider_discovery: Vec::new(),
+            discovery_attempted: HashSet::new(),
             provider_form: ProviderForm::new(),
             provider_editing: false,
             provider_active: 0,
@@ -3564,6 +3653,11 @@ impl GlassPreview {
             return;
         }
         merge_custom_providers(&mut models, &self.custom_providers);
+        merge_discovered_models(
+            &mut models,
+            &self.custom_providers,
+            &self.provider_discovery,
+        );
         self.thinking_from = self.thinking_shown_index();
         self.thinking_epoch = self.thinking_epoch.wrapping_add(1);
         let active_id = self.models.get(self.model).map(|choice| choice.id.clone());
@@ -3577,6 +3671,102 @@ impl GlassPreview {
             .get(self.model)
             .and_then(|choice| stored_thinking(&choice.id))
             .unwrap_or(ThinkingLevel::Auto);
+        cx.notify();
+    }
+
+    /// Fetch one custom provider's model list from its endpoint
+    /// (`GET {base}/models`) on the background executor. OpenAI-wire
+    /// providers only: the Anthropic native wire has no model-listing
+    /// route. `force` (a save) always refetches; otherwise each provider
+    /// is attempted at most once per session. Failure is silent — the
+    /// manually typed model row simply stays the provider's only row.
+    fn discover_provider_models(&mut self, provider_id: &str, force: bool, cx: &mut Context<Self>) {
+        let Some(provider) = self
+            .custom_providers
+            .iter()
+            .find(|provider| provider.model_id == provider_id)
+            .cloned()
+        else {
+            return;
+        };
+        if provider.api_kind != WireFormat::OpenAi {
+            return;
+        }
+        if force {
+            self.discovery_attempted.insert(provider_id.to_string());
+            // A superseded definition's models must not outlive it: drop
+            // the old list now; a failed refetch leaves the manual row.
+            self.provider_discovery
+                .retain(|entry| entry.provider_id != provider_id);
+        } else if !self.discovery_attempted.insert(provider_id.to_string()) {
+            return;
+        }
+        let auth = va_core::router_client::RouterAuth {
+            bearer: Some(provider.key.clone()).filter(|key| !key.is_empty()),
+            api_key: None,
+        };
+        let base_url = provider.base_url.clone();
+        let provider_id = provider_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    va_core::router_client::fetch_provider_models(&base_url, &auth, 1_500)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.apply_provider_discovery(&provider_id, fetched, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Land a discovery answer: replace the provider's discovered rows
+    /// with the fresh list. An error keeps whatever the menu already
+    /// shows (on a first attempt, just the manual row) — discovery never
+    /// surfaces an error wall.
+    fn apply_provider_discovery(
+        &mut self,
+        provider_id: &str,
+        fetched: Result<Vec<GatewayModel>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(models) = fetched else {
+            return;
+        };
+        // The provider may have been removed while the fetch was out.
+        if !self
+            .custom_providers
+            .iter()
+            .any(|provider| provider.model_id == provider_id)
+        {
+            return;
+        }
+        self.provider_discovery
+            .retain(|entry| entry.provider_id != provider_id);
+        self.provider_discovery.push(ProviderDiscovery {
+            provider_id: provider_id.to_string(),
+            models,
+        });
+        let selected_id = self.models.get(self.model).map(|choice| choice.id.clone());
+        self.models.retain(|choice| {
+            !(choice.custom
+                && choice.provider_id.as_deref() == Some(provider_id)
+                && choice.id != provider_id)
+        });
+        merge_discovered_models(
+            &mut self.models,
+            &self.custom_providers,
+            &self.provider_discovery,
+        );
+        if let Some(id) = selected_id {
+            self.model = self
+                .models
+                .iter()
+                .position(|choice| choice.id == id)
+                .unwrap_or(0);
+        }
         cx.notify();
     }
 
@@ -3923,10 +4113,21 @@ impl GlassPreview {
                 // workbench.
                 if choice.custom {
                     live.direct_endpoint = choice.endpoint.clone();
-                    let provider = self
-                        .custom_providers
-                        .iter()
-                        .find(|provider| provider.model_id == choice.id);
+                    // Discovered rows carry their provider's identity;
+                    // the provider's own row is found by its model id.
+                    let provider = choice
+                        .provider_id
+                        .as_deref()
+                        .and_then(|provider_id| {
+                            self.custom_providers
+                                .iter()
+                                .find(|provider| provider.model_id == provider_id)
+                        })
+                        .or_else(|| {
+                            self.custom_providers
+                                .iter()
+                                .find(|provider| provider.model_id == choice.id)
+                        });
                     live.direct_api_key = provider
                         .map(|provider| provider.key.clone())
                         .filter(|value| !value.is_empty());
@@ -4231,6 +4432,15 @@ impl GlassPreview {
             .get(self.model)
             .and_then(|choice| stored_thinking(&choice.id))
             .unwrap_or(ThinkingLevel::Auto);
+        // Selecting any of a custom provider's rows is the cheap moment
+        // to learn what its endpoint actually serves (once per session).
+        if let Some(provider_id) = self
+            .models
+            .get(self.model)
+            .and_then(|choice| choice.provider_id.clone())
+        {
+            self.discover_provider_models(&provider_id, false, cx);
+        }
         cx.notify();
     }
 
@@ -4368,9 +4578,21 @@ impl GlassPreview {
             .retain(|existing| existing.model_id != model_id);
         self.custom_providers.push(provider);
         store_custom_providers(&self.custom_providers);
-        self.models
-            .retain(|choice| !(choice.custom && choice.id == model_id));
+        // The saved definition supersedes the provider's old rows,
+        // discovered ones included; discovery below refetches them.
+        self.models.retain(|choice| {
+            !(choice.custom
+                && (choice.id == model_id
+                    || choice.provider_id.as_deref() == Some(model_id.as_str())))
+        });
+        self.provider_discovery
+            .retain(|entry| entry.provider_id != model_id);
         merge_custom_providers(&mut self.models, &self.custom_providers);
+        merge_discovered_models(
+            &mut self.models,
+            &self.custom_providers,
+            &self.provider_discovery,
+        );
         if let Some(id) = selected_id {
             self.model = self
                 .models
@@ -4380,6 +4602,7 @@ impl GlassPreview {
         }
         self.provider_form = ProviderForm::new();
         self.provider_editing = false;
+        self.discover_provider_models(&model_id, true, cx);
         cx.notify();
     }
 
@@ -4392,7 +4615,11 @@ impl GlassPreview {
             return;
         }
         let selected_id = self.models.get(self.model).map(|choice| choice.id.clone());
-        let removed_selected = selected_id.as_deref() == Some(model_id);
+        // The selection counts as removed when it is the provider's own
+        // row or any model discovery contributed.
+        let removed_selected = self.models.get(self.model).is_some_and(|choice| {
+            choice.id == model_id || choice.provider_id.as_deref() == Some(model_id)
+        });
         if removed_selected {
             self.thinking_from = self.thinking_shown_index();
             self.thinking_epoch = self.thinking_epoch.wrapping_add(1);
@@ -4400,8 +4627,13 @@ impl GlassPreview {
         self.custom_providers
             .retain(|provider| provider.model_id != model_id);
         store_custom_providers(&self.custom_providers);
-        self.models
-            .retain(|choice| !(choice.custom && choice.id == model_id));
+        self.provider_discovery
+            .retain(|entry| entry.provider_id != model_id);
+        self.discovery_attempted.remove(model_id);
+        self.models.retain(|choice| {
+            !(choice.custom
+                && (choice.id == model_id || choice.provider_id.as_deref() == Some(model_id)))
+        });
         self.model = selected_id
             .as_deref()
             .filter(|id| *id != model_id)
@@ -8034,7 +8266,12 @@ fn model_option(
         )
         .when(active, |this| this.child(icon("check", 13.0, brand_text())))
         .when(choice.custom, |this| {
-            let id = choice.id.clone();
+            // Removal targets the owning provider: its own row and its
+            // discovered models all leave together.
+            let id = choice
+                .provider_id
+                .clone()
+                .unwrap_or_else(|| choice.id.clone());
             this.child(
                 div()
                     .id(("glass-model-remove", index))
@@ -13129,6 +13366,7 @@ mod tests {
             preset: None,
             router_levels: None,
             combo_ladder: None,
+            provider_id: None,
         }
     }
 
@@ -13634,6 +13872,79 @@ mod tests {
         assert_eq!(unique.id, "unique-id");
         assert!(unique.custom);
         assert_eq!(unique.endpoint.as_deref(), Some("http://localhost:9999/v1"));
+    }
+
+    fn gateway_model(id: &str, effort_levels: Option<Vec<&str>>) -> GatewayModel {
+        GatewayModel {
+            id: id.to_string(),
+            effort_levels: effort_levels
+                .map(|levels| levels.into_iter().map(str::to_string).collect()),
+            members: None,
+        }
+    }
+
+    #[test]
+    fn discovery_merge_adds_served_models_under_the_provider() {
+        use ThinkingLevel::{Deep, Fast};
+        let provider = custom_provider("manual-model", vec![Fast, Deep], None);
+        let providers = vec![provider];
+        let discovery = vec![ProviderDiscovery {
+            provider_id: "manual-model".to_string(),
+            models: vec![
+                // The manually typed id is served too: the manual row wins.
+                gateway_model("manual-model", None),
+                gateway_model("served-a", Some(vec!["low", "high"])),
+                gateway_model("served-b", None),
+            ],
+        }];
+        let mut models = Vec::new();
+        merge_custom_providers(&mut models, &providers);
+        merge_discovered_models(&mut models, &providers, &discovery);
+        let ids: Vec<&str> = models.iter().map(|choice| choice.id.as_str()).collect();
+        assert_eq!(ids, vec!["manual-model", "served-a", "served-b"]);
+        let served = &models[1];
+        assert_eq!(served.label, "Test Provider · served-a");
+        assert_eq!(served.endpoint.as_deref(), Some("http://localhost:9999/v1"));
+        assert!(served.custom);
+        assert_eq!(served.provider_id.as_deref(), Some("manual-model"));
+        // The provider's declared ladder applies to discovered rows…
+        assert_eq!(ladder_for_choice(served), vec![Fast, Deep]);
+        // …and the endpoint's own effort annotation is preserved (it
+        // would win if the provider had declared nothing — declared is
+        // Some here, so this only pins the parse survived the merge).
+        assert_eq!(served.router_levels, Some(vec![Fast, Deep]));
+    }
+
+    #[test]
+    fn discovery_merge_caps_rows_and_ignores_unknown_providers() {
+        let provider = custom_provider("only-model", vec![], None);
+        let providers = vec![provider];
+        let many: Vec<GatewayModel> = (0..150)
+            .map(|i| gateway_model(&format!("m-{i}"), None))
+            .collect();
+        let discovery = vec![
+            ProviderDiscovery {
+                provider_id: "only-model".to_string(),
+                models: many,
+            },
+            // An entry for a provider that no longer exists is inert.
+            ProviderDiscovery {
+                provider_id: "gone-provider".to_string(),
+                models: vec![gateway_model("ghost", None)],
+            },
+        ];
+        let mut models = Vec::new();
+        merge_custom_providers(&mut models, &providers);
+        merge_discovered_models(&mut models, &providers, &discovery);
+        // Manual row + exactly the cap of discovered rows, no ghost.
+        assert_eq!(models.len(), 1 + PROVIDER_DISCOVERY_CAP);
+        assert!(!models.iter().any(|choice| choice.id == "ghost"));
+        // No discovery at all (the failure path) leaves the menu as-is.
+        let mut models = Vec::new();
+        merge_custom_providers(&mut models, &providers);
+        merge_discovered_models(&mut models, &providers, &[]);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "only-model");
     }
 
     #[test]

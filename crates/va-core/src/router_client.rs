@@ -1272,6 +1272,74 @@ pub fn fetch_v1_models_detailed_default(timeout_ms: u64) -> Result<Vec<GatewayMo
     parse_v1_models_detailed(&fetch_v1_models_body(timeout_ms)?)
 }
 
+/// Parse an OpenAI-style provider base URL into (host, port, path prefix,
+/// tls) — the same contract the desktop's direct chat path uses: http
+/// defaults to port 80 over the raw transport, https to 443 over WinHTTP,
+/// the path prefix (e.g. `/v1`) is preserved for the caller to append a
+/// route to, and anything malformed fails closed to `None`.
+pub fn parse_provider_base_url(base_url: &str) -> Option<(String, u16, String, bool)> {
+    let trimmed = base_url.trim();
+    let (rest, tls) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (rest, true)
+    } else {
+        (trimmed.strip_prefix("http://")?, false)
+    };
+    let rest = rest.trim_end_matches('/');
+    let (authority, prefix) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok()?),
+        None => (authority, if tls { 443 } else { 80 }),
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host.to_string(), port, prefix, tls))
+}
+
+/// Fetch the model catalogue of an arbitrary OpenAI-compatible provider
+/// (`GET {base}/models`) — the discovery call behind the desktop's Add
+/// Provider form, used for local servers (LM Studio, Ollama, Unsloth
+/// Studio, a Vibe Local node) and keyed cloud endpoints alike. The
+/// provider's key travels as `Authorization: Bearer` via `auth`; the
+/// Router's capability annotations are preserved when the endpoint
+/// returns them. Any failure (unreachable, non-2xx, unparsable body,
+/// https on a build without the WinHTTP transport) is an `Err` — the
+/// caller degrades to the manually typed model id.
+pub fn fetch_provider_models(
+    base_url: &str,
+    auth: &RouterAuth,
+    timeout_ms: u64,
+) -> Result<Vec<GatewayModel>, String> {
+    let (host, port, prefix, tls) = parse_provider_base_url(base_url)
+        .ok_or_else(|| format!("malformed provider base URL: {base_url}"))?;
+    let path = format!("{prefix}/models");
+    let body = if tls {
+        let response =
+            crate::winhttp::request("GET", &host, port, &path, &auth.headers(), "", timeout_ms)?;
+        if !(200..300).contains(&response.status) {
+            return Err(format!("/models returned HTTP {}", response.status));
+        }
+        response.body
+    } else {
+        let (status, _headers, body) = http_get(
+            &host,
+            port,
+            &path,
+            auth,
+            &RequestContext::default(),
+            Duration::from_millis(timeout_ms),
+        )?;
+        if !(200..300).contains(&status) {
+            return Err(format!("/models returned HTTP {status}"));
+        }
+        body
+    };
+    parse_v1_models_detailed(&body)
+}
+
 /// Chat completion against the configured default gateway.
 pub fn chat_completion_default(
     ctx: &RequestContext,
@@ -1557,6 +1625,54 @@ mod tests {
         );
         assert!(parse_v1_models_detailed("").is_err());
         assert!(parse_v1_models_detailed(r#"{"data": []}"#).is_err());
+    }
+
+    #[test]
+    fn provider_base_url_parsing_fails_closed() {
+        assert_eq!(
+            parse_provider_base_url("http://localhost:1234/v1"),
+            Some(("localhost".to_string(), 1234, "/v1".to_string(), false))
+        );
+        assert_eq!(
+            parse_provider_base_url("http://127.0.0.1:20129/v1"),
+            Some(("127.0.0.1".to_string(), 20129, "/v1".to_string(), false))
+        );
+        assert_eq!(
+            parse_provider_base_url("http://example.com"),
+            Some(("example.com".to_string(), 80, String::new(), false))
+        );
+        assert_eq!(
+            parse_provider_base_url("http://localhost:11434/v1/"),
+            Some(("localhost".to_string(), 11434, "/v1".to_string(), false))
+        );
+        assert_eq!(
+            parse_provider_base_url("https://api.openai.com/v1"),
+            Some(("api.openai.com".to_string(), 443, "/v1".to_string(), true))
+        );
+        assert_eq!(
+            parse_provider_base_url("https://api.anthropic.com:8443/v1/"),
+            Some((
+                "api.anthropic.com".to_string(),
+                8443,
+                "/v1".to_string(),
+                true
+            ))
+        );
+        assert_eq!(parse_provider_base_url("http://host:0/v1"), None);
+        assert_eq!(parse_provider_base_url("https://host:0/v1"), None);
+        assert_eq!(parse_provider_base_url("http://:1234/v1"), None);
+        assert_eq!(parse_provider_base_url("ftp://example.com/v1"), None);
+        assert_eq!(parse_provider_base_url("garbage"), None);
+        assert_eq!(parse_provider_base_url(""), None);
+    }
+
+    #[test]
+    fn provider_models_fetch_of_a_closed_port_errors() {
+        // Port 1 (tcpmux) never serves a catalogue; discovery must surface
+        // an Err the desktop can degrade on, never a panic or empty list.
+        let fetched = fetch_provider_models("http://127.0.0.1:1/v1", &RouterAuth::default(), 300);
+        assert!(fetched.is_err());
+        assert!(fetch_provider_models("not a url", &RouterAuth::default(), 300).is_err());
     }
 
     #[test]
