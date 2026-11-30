@@ -1,0 +1,140 @@
+name: Release
+
+# Tag-driven releases: pushing a tag like v2.7.0 builds the Windows
+# desktop + CLI and the Linux CLI, names the files with the locked
+# scheme (vibe-assembly-<platform>-<arch> for the desktop,
+# vibe-assembly-cli-<platform>-<arch> for the CLI), and publishes a
+# GitHub release with a single SHA256SUMS file. The release notes live
+# in .ai/release-notes-<tag>.md and must be committed before tagging;
+# the verify job fails loudly if the tag, the workspace version, and
+# the notes file do not all agree.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  verify-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the tag matches the workspace version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk '/^\[workspace\.package\]/{f=1; next} /^\[/{f=0} f && /^version *=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::could not read the [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [ "v$version" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match workspace version v$version"
+            exit 1
+          fi
+          notes=".ai/release-notes-${GITHUB_REF_NAME}.md"
+          if [ ! -f "$notes" ]; then
+            echo "::error::release notes file $notes is missing; commit it before tagging"
+            exit 1
+          fi
+          echo "Tag ${GITHUB_REF_NAME} matches workspace version $version; notes: $notes"
+
+  windows:
+    needs: verify-version
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: ulimit -s unlimited && cargo build --release -p va-desktop -p va-cli -j 2
+      - name: Stage Windows assets
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/vibe-assembly-desktop.exe dist/vibe-assembly-windows-x64.exe
+          cp target/release/vibe-assembly.exe dist/vibe-assembly-cli-windows-x64.exe
+          test -f dist/vibe-assembly-windows-x64.exe
+          test -f dist/vibe-assembly-cli-windows-x64.exe
+          ./dist/vibe-assembly-cli-windows-x64.exe --version
+      - name: Upload Windows assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/vibe-assembly-windows-x64.exe
+            dist/vibe-assembly-cli-windows-x64.exe
+          if-no-files-found: error
+
+  linux:
+    needs: verify-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI
+        run: cargo build --release -p va-cli -j 2
+      - name: Stage Linux asset
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/vibe-assembly dist/vibe-assembly-cli-linux-x64
+          chmod +x dist/vibe-assembly-cli-linux-x64
+          test -x dist/vibe-assembly-cli-linux-x64
+          ./dist/vibe-assembly-cli-linux-x64 --version
+      - name: Upload Linux asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/vibe-assembly-cli-linux-x64
+          if-no-files-found: error
+
+  release:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Windows assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: dist
+      - name: Download Linux asset
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: dist
+      - name: Generate checksums and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sums="vibe-assembly-${GITHUB_REF_NAME}-SHA256SUMS.txt"
+          for f in vibe-assembly-windows-x64.exe vibe-assembly-cli-windows-x64.exe vibe-assembly-cli-linux-x64; do
+            if [ ! -f "dist/$f" ]; then
+              echo "::error::missing staged asset dist/$f"
+              exit 1
+            fi
+          done
+          (cd dist && sha256sum vibe-assembly-windows-x64.exe vibe-assembly-cli-windows-x64.exe vibe-assembly-cli-linux-x64 > "$sums")
+          cat "dist/$sums"
+          notes=".ai/release-notes-${GITHUB_REF_NAME}.md"
+          if [ ! -f "$notes" ]; then
+            echo "::error::release notes file $notes is missing"
+            exit 1
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "Vibe Assembly ${GITHUB_REF_NAME}" \
+            --notes-file "$notes" \
+            "dist/vibe-assembly-windows-x64.exe" \
+            "dist/vibe-assembly-cli-windows-x64.exe" \
+            "dist/vibe-assembly-cli-linux-x64" \
+            "dist/$sums"

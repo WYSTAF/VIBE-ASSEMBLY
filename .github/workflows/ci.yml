@@ -53,11 +53,11 @@ jobs:
       - name: Package Linux CLI
         run: |
           mkdir -p dist
-          cp target/release/vibe-assembly "dist/Vibe Assembly CLI"
-          chmod +x "dist/Vibe Assembly CLI"
+          cp target/release/vibe-assembly "dist/vibe-assembly-cli-linux-x64"
+          chmod +x "dist/vibe-assembly-cli-linux-x64"
       - name: Upload Linux CLI artifact
         uses: actions/upload-artifact@v4
         with:
           name: vibe-assembly-linux-x86_64
-          path: "dist/Vibe Assembly CLI"
+          path: "dist/vibe-assembly-cli-linux-x64"
           if-no-files-found: error
