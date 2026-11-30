@@ -27,6 +27,7 @@ icon_set!(
     "brand-omniroute",
     "brand-openai",
     "brand-openrouter",
+    "brand-vibe-assembly",
     "brand-vibe-router",
     "brand-xai",
     "check",
