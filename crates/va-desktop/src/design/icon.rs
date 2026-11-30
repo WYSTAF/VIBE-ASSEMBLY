@@ -21,6 +21,7 @@ icon_set!(
     "chevron-left",
     "chevron-right",
     "code",
+    "copy",
     "external-link",
     "file-code",
     "file-text",

@@ -160,7 +160,7 @@ impl MidnightPreview {
 }
 
 impl Render for MidnightPreview {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.mode;
         div()
             .size_full()
@@ -169,7 +169,7 @@ impl Render for MidnightPreview {
             .bg(canvas())
             .font_family(theme::ui_font())
             .text_color(ink())
-            .child(titlebar())
+            .child(titlebar(window.is_maximized()))
             .child(
                 div()
                     .flex_1()
@@ -185,7 +185,7 @@ impl Render for MidnightPreview {
 
 // ----------------------------------------------------------------- titlebar
 
-fn titlebar() -> Div {
+fn titlebar(maximized: bool) -> Div {
     div()
         .h(px(TITLEBAR))
         .flex_shrink_0()
@@ -234,7 +234,7 @@ fn titlebar() -> Div {
         ))
         .child(window_control(
             "win-max",
-            "square",
+            if maximized { "copy" } else { "square" },
             WindowControlArea::Max,
             false,
         ))

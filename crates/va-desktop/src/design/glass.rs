@@ -417,6 +417,13 @@ const TITLEBAR: f32 = 56.0;
 const STATUS: f32 = 30.0;
 const NAV_ITEM: f32 = 36.0;
 const NAV_W: f32 = 56.0;
+// The model pill never sizes to its label: model and level names change
+// length on every selection, and a content-sized pill would drag the
+// centred header — and the menu panel anchored to the pill — sideways each
+// time. 248 fits "Sonnet 4.6 · Balanced (coerced)" at 12px medium plus the
+// sparkles, chevron, gaps and padding; anything longer truncates inside.
+const MODEL_PILL_W: f32 = 248.0;
+const MODEL_PILL_W_COMPACT: f32 = 168.0;
 // The edge nav is drawn as a blade: a straight left edge, a top scooped away
 // by a wide S-curve, a rounded bottom-left corner and a taper that ends in a
 // point at the lower right. The context arc curls off beside that point.
@@ -1565,10 +1572,12 @@ enum ModelCatalog {
 }
 
 /// A Codex-style depth ladder: Auto keeps the model default, the rest trade
-/// latency and cost for more reasoning depth.
+/// latency and cost for more reasoning depth. Not every model offers every
+/// rung — `ladder_for_choice` decides which of these a slider may show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThinkingLevel {
     Auto,
+    Minimal,
     Fast,
     Balanced,
     Deep,
@@ -1576,8 +1585,9 @@ enum ThinkingLevel {
 }
 
 impl ThinkingLevel {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Auto,
+        Self::Minimal,
         Self::Fast,
         Self::Balanced,
         Self::Deep,
@@ -1587,6 +1597,7 @@ impl ThinkingLevel {
     fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
+            Self::Minimal => "Minimal",
             Self::Fast => "Fast",
             Self::Balanced => "Balanced",
             Self::Deep => "Deep",
@@ -1597,6 +1608,7 @@ impl ThinkingLevel {
     fn hint(self) -> &'static str {
         match self {
             Self::Auto => "Model default",
+            Self::Minimal => "Almost no reasoning, instant replies",
             Self::Fast => "Minimal reasoning, quickest replies",
             Self::Balanced => "Everyday coding",
             Self::Deep => "Hard reasoning and debugging",
@@ -1607,6 +1619,7 @@ impl ThinkingLevel {
     fn effort(self) -> ReasoningEffort {
         match self {
             Self::Auto => ReasoningEffort::Auto,
+            Self::Minimal => ReasoningEffort::Minimal,
             Self::Fast => ReasoningEffort::Low,
             Self::Balanced => ReasoningEffort::Medium,
             Self::Deep => ReasoningEffort::High,
@@ -1617,6 +1630,7 @@ impl ThinkingLevel {
     fn from_effort(effort: ReasoningEffort) -> Self {
         match effort {
             ReasoningEffort::Auto => Self::Auto,
+            ReasoningEffort::Minimal => Self::Minimal,
             ReasoningEffort::Low => Self::Fast,
             ReasoningEffort::Medium => Self::Balanced,
             ReasoningEffort::High => Self::Deep,
@@ -1634,6 +1648,137 @@ fn effective_thinking(model_id: &str, level: ThinkingLevel) -> (ThinkingLevel, b
         Some(e) if e != requested => (ThinkingLevel::from_effort(e), true),
         None if requested != ReasoningEffort::Auto => (ThinkingLevel::Auto, true),
         _ => (level, false),
+    }
+}
+
+/// The thinking levels the slider offers for one catalogue row, in ladder
+/// order. Auto is never a step — it lives on the orb beside the slider.
+///
+/// This is the one place the menu asks what a model supports. Router combos
+/// route each request across unknown member models, so they get the
+/// conservative trio every reasoning model honours; single models defer to
+/// the per-model ladder in va-core. When the Router one day exposes
+/// per-model effort capability, it plugs in here.
+fn ladder_for_choice(choice: &ModelChoice) -> Vec<ThinkingLevel> {
+    if choice.combo {
+        return vec![
+            ThinkingLevel::Fast,
+            ThinkingLevel::Balanced,
+            ThinkingLevel::Deep,
+        ];
+    }
+    ReasoningEffort::supported_ladder(&choice.id)
+        .into_iter()
+        .map(ThinkingLevel::from_effort)
+        .collect()
+}
+
+/// The level the menu may honestly show for one catalogue row: the stored
+/// level after coercion. Single models defer to `effective_thinking`;
+/// combos clamp the stored level to the nearest offered step, because each
+/// routed member applies its own coercion at request time.
+fn shown_thinking(
+    choice: &ModelChoice,
+    ladder: &[ThinkingLevel],
+    stored: ThinkingLevel,
+) -> ThinkingLevel {
+    if !choice.combo {
+        return effective_thinking(&choice.id, stored).0;
+    }
+    if stored == ThinkingLevel::Auto || ladder.contains(&stored) {
+        return stored;
+    }
+    let rank = |level: ThinkingLevel| {
+        ThinkingLevel::ALL
+            .iter()
+            .position(|&rung| rung == level)
+            .unwrap_or(0)
+    };
+    let target = rank(stored);
+    ladder
+        .iter()
+        .copied()
+        .min_by_key(|step| rank(*step).abs_diff(target))
+        .unwrap_or(ThinkingLevel::Auto)
+}
+
+// ------------------------------------------------------- thinking slider
+
+/// Slider geometry. The track width is exact, not flexed: the menu panel is
+/// 272 wide with 6px padding (260 of content), the Auto orb takes 26 and
+/// the gap 8, leaving 226 for the track — knob math can rely on it.
+const THINKING_ORB: f32 = 26.0;
+const THINKING_TRACK_W: f32 = 226.0;
+const THINKING_TRACK_H: f32 = 26.0;
+const THINKING_KNOB: f32 = 22.0;
+
+/// Index of `level` within a model's ladder, or `None` when the level is
+/// not a slider step (Auto lives on the orb, never on the track).
+fn slider_index(ladder: &[ThinkingLevel], level: ThinkingLevel) -> Option<usize> {
+    if level == ThinkingLevel::Auto {
+        return None;
+    }
+    ladder.iter().position(|&step| step == level)
+}
+
+/// Level at a slider index, clamped into the ladder's range.
+fn level_for_index(ladder: &[ThinkingLevel], index: usize) -> Option<ThinkingLevel> {
+    if ladder.is_empty() {
+        return None;
+    }
+    Some(ladder[index.min(ladder.len() - 1)])
+}
+
+/// Nearest step for a click at `fraction` of the knob's travel: steps are
+/// evenly spaced, so the fraction scales onto the step range and rounds.
+/// The track's invisible click zones are laid out on the same boundaries
+/// (midpoints between step centres), so zone clicks and this helper agree.
+fn snap_step(fraction: f32, steps: usize) -> usize {
+    if steps <= 1 {
+        return 0;
+    }
+    let scaled = fraction.clamp(0.0, 1.0) * (steps - 1) as f32;
+    (scaled.round() as usize).min(steps - 1)
+}
+
+/// Knob centre x for a step within the track: centres are evenly spaced
+/// across the travel range, inset by the knob radius from each end.
+fn slider_step_x(steps: usize, index: usize) -> f32 {
+    if steps <= 1 {
+        return THINKING_KNOB / 2.0;
+    }
+    let index = index.min(steps - 1);
+    let travel = THINKING_TRACK_W - THINKING_KNOB;
+    THINKING_KNOB / 2.0 + travel * index as f32 / (steps - 1) as f32
+}
+
+/// Interpolated knob centre between two steps at animation time `t`.
+/// Epoch 0 means no change has been animated yet: rest at the target.
+fn slider_knob_x(steps: usize, from: usize, to: usize, epoch: usize, t: f32) -> f32 {
+    let target = slider_step_x(steps, to);
+    if epoch == 0 {
+        return target;
+    }
+    let start = slider_step_x(steps, from);
+    start + (target - start) * t.clamp(0.0, 1.0)
+}
+
+/// Knob diameter during a step change: a gentle swell peaking mid-glide.
+/// A plain size change — the knob's shadow is static and never animated.
+fn slider_knob_size(epoch: usize, t: f32) -> f32 {
+    if epoch == 0 {
+        return THINKING_KNOB;
+    }
+    THINKING_KNOB * (1.0 + 0.12 * (std::f32::consts::PI * t.clamp(0.0, 1.0)).sin())
+}
+
+/// Caption opacity ramp on a level change: the new hint fades in. Epoch 0
+/// is the menu's first paint, which must not fade.
+fn thinking_caption_opacity(epoch: usize, t: f32) -> f32 {
+    if epoch == 0 {
+        1.0
+    } else {
+        0.35 + 0.65 * t.clamp(0.0, 1.0)
     }
 }
 
@@ -1824,6 +1969,8 @@ pub struct GlassPreview {
     models: Vec<ModelChoice>,
     model_catalog: ModelCatalog,
     thinking: ThinkingLevel,
+    thinking_epoch: usize,
+    thinking_from: Option<usize>,
     model_menu: bool,
     session_map: bool,
     repo: RepoSnapshot,
@@ -1924,6 +2071,8 @@ impl GlassPreview {
             models,
             model_catalog: ModelCatalog::Builtin,
             thinking,
+            thinking_epoch: 0,
+            thinking_from: None,
             model_menu: false,
             session_map: false,
             repo: RepoSnapshot::default(),
@@ -1993,6 +2142,8 @@ impl GlassPreview {
             cx.notify();
             return;
         }
+        self.thinking_from = self.thinking_shown_index();
+        self.thinking_epoch = self.thinking_epoch.wrapping_add(1);
         let active_id = self.models.get(self.model).map(|choice| choice.id.clone());
         self.model = active_id
             .and_then(|id| models.iter().position(|choice| choice.id == id))
@@ -2554,10 +2705,27 @@ impl GlassPreview {
 
     fn toggle_model_menu(&mut self, cx: &mut Context<Self>) {
         self.model_menu = !self.model_menu;
+        if self.model_menu {
+            // A freshly opened menu paints the knob at rest; the glide only
+            // runs for changes made while the menu is open.
+            self.thinking_epoch = 0;
+            self.thinking_from = None;
+        }
         cx.notify();
     }
 
+    /// The slider index the knob currently rests at for the selected model,
+    /// after coercion — the starting point for the next change's glide.
+    fn thinking_shown_index(&self) -> Option<usize> {
+        let choice = self.models.get(self.model)?;
+        let ladder = ladder_for_choice(choice);
+        let shown = shown_thinking(choice, &ladder, self.thinking);
+        slider_index(&ladder, shown)
+    }
+
     fn set_model(&mut self, model: usize, cx: &mut Context<Self>) {
+        self.thinking_from = self.thinking_shown_index();
+        self.thinking_epoch = self.thinking_epoch.wrapping_add(1);
         self.model = model.min(self.models.len().saturating_sub(1));
         self.model_menu = false;
         self.thinking = self
@@ -2569,6 +2737,8 @@ impl GlassPreview {
     }
 
     fn set_thinking(&mut self, level: ThinkingLevel, cx: &mut Context<Self>) {
+        self.thinking_from = self.thinking_shown_index();
+        self.thinking_epoch = self.thinking_epoch.wrapping_add(1);
         self.thinking = level;
         if let Some(choice) = self.models.get(self.model) {
             store_thinking(&choice.id, level);
@@ -2846,6 +3016,8 @@ impl Render for GlassPreview {
         let models = self.models.clone();
         let model_catalog = self.model_catalog;
         let thinking = self.thinking;
+        let thinking_epoch = self.thinking_epoch;
+        let thinking_from = self.thinking_from;
         let model_menu = self.model_menu;
         let session_map = self.session_map;
         let web_search = self.web_search;
@@ -2939,7 +3111,10 @@ impl Render for GlassPreview {
                 }
             }))
             .child(backdrop())
-            .child(titlebar(day, search_open, cx))
+            // `is_maximized` reads live platform state; a zoom change always
+            // resizes the window, and the resize-driven repaint re-reads it,
+            // so the max glyph flips without any explicit observation.
+            .child(titlebar(day, search_open, window.is_maximized(), cx))
             .child({
                 let content = div()
                     .flex_1()
@@ -2979,6 +3154,8 @@ impl Render for GlassPreview {
                                             models: models.clone(),
                                             model_catalog,
                                             thinking,
+                                            thinking_epoch,
+                                            thinking_from,
                                             model_menu,
                                             session_map,
                                             map_scale: ((f32::from(thread_w) - 64.0) / MAP_W)
@@ -3084,7 +3261,7 @@ fn backdrop() -> Div {
 
 // ----------------------------------------------------------------- titlebar
 
-fn titlebar(day: bool, search_open: bool, cx: &mut Context<GlassPreview>) -> Div {
+fn titlebar(day: bool, search_open: bool, maximized: bool, cx: &mut Context<GlassPreview>) -> Div {
     div()
         .h(px(TITLEBAR))
         .flex_shrink_0()
@@ -3130,7 +3307,7 @@ fn titlebar(day: bool, search_open: bool, cx: &mut Context<GlassPreview>) -> Div
         ))
         .child(window_control(
             "win-max",
-            "square",
+            max_icon(maximized),
             WindowControlArea::Max,
             false,
         ))
@@ -3850,6 +4027,8 @@ struct ConversationState {
     models: Vec<ModelChoice>,
     model_catalog: ModelCatalog,
     thinking: ThinkingLevel,
+    thinking_epoch: usize,
+    thinking_from: Option<usize>,
     model_menu: bool,
     session_map: bool,
     map_scale: f32,
@@ -3881,6 +4060,8 @@ fn conversation(
         models,
         model_catalog,
         thinking,
+        thinking_epoch,
+        thinking_from,
         model_menu,
         session_map,
         map_scale,
@@ -3908,6 +4089,8 @@ fn conversation(
             &models,
             model_catalog,
             thinking,
+            thinking_epoch,
+            thinking_from,
             model_menu,
             session_map,
             cx,
@@ -4063,11 +4246,215 @@ fn conversation(
         })
 }
 
+/// The THINKING section of the model menu: an Auto orb beside a stepped
+/// slider whose rungs are the selected model's own ladder (`ladder_for_choice`).
+/// Models with no explicit levels get a note instead — Auto is all they have.
+///
+/// The animation stays light by construction: a single animated carrier
+/// width drives both the fill and the knob position (the knob rides the
+/// carrier's right edge), the knob's swell reuses the same epoch and `t`
+/// through a pure size function, and the caption is a plain opacity fade.
+/// No shadow, blur or glow is ever animated, the closures only recompute
+/// `Copy` style values, and `motion()` collapses the duration to 1ms under
+/// reduced motion.
+fn thinking_section(
+    choice: Option<&ModelChoice>,
+    stored: ThinkingLevel,
+    epoch: usize,
+    from: Option<usize>,
+    cx: &mut Context<GlassPreview>,
+) -> Div {
+    let ladder = choice.map(ladder_for_choice).unwrap_or_default();
+    let shown = choice
+        .map(|choice| shown_thinking(choice, &ladder, stored))
+        .unwrap_or(ThinkingLevel::Auto);
+    let section = div()
+        .mt(px(6.0))
+        .pt(px(6.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .border_t_1()
+        .border_color(panel_border_soft())
+        .child(model_group_label("THINKING", shown.label()));
+    if ladder.is_empty() {
+        return section.child(
+            div().px(px(10.0)).pb(px(2.0)).child(
+                div()
+                    .text_size(px(10.5))
+                    .line_height(px(15.0))
+                    .text_color(ink_muted())
+                    .child("No thinking levels — this model always uses its own default."),
+            ),
+        );
+    }
+    let combo = choice.map(|choice| choice.combo).unwrap_or(false);
+    let steps = ladder.len();
+    let active_index = slider_index(&ladder, shown);
+    let parked = active_index.is_none();
+    let knob_index = active_index.unwrap_or(0);
+    let from_index = from.unwrap_or(knob_index);
+    let auto_active = stored == ThinkingLevel::Auto;
+    let caption_text = if combo && shown != ThinkingLevel::Auto {
+        format!("{} · applies per routed model", shown.hint())
+    } else {
+        shown.hint().to_string()
+    };
+
+    let orb = div()
+        .id("glass-thinking-auto")
+        .size(px(THINKING_ORB))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .cursor_pointer()
+        .tooltip(hint(ThinkingLevel::Auto.hint()))
+        .when(auto_active, |this| this.bg(brand()).shadow(brand_glow()))
+        .when(!auto_active, |this| {
+            this.bg(tint(0x0A))
+                .border_1()
+                .border_color(panel_border_soft())
+                .hover(|style| style.bg(hover_wash()))
+        })
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.set_thinking(ThinkingLevel::Auto, cx);
+        }))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(if auto_active {
+                    brand_ink()
+                } else {
+                    ink_muted()
+                })
+                .child("A"),
+        );
+
+    // The knob rides the carrier's right edge, so one animated width moves
+    // the fill and the knob together and they can never drift apart.
+    let knob = div()
+        .absolute()
+        .right(px(-THINKING_KNOB / 2.0))
+        .top(px((THINKING_TRACK_H - THINKING_KNOB) / 2.0))
+        .size(px(THINKING_KNOB))
+        .rounded_full()
+        .when(parked, |this| {
+            this.bg(tint(0x14))
+                .border_1()
+                .border_color(panel_border_soft())
+        })
+        .when(!parked, |this| this.bg(brand()).shadow(soft_shadow()))
+        .with_animation(
+            ("glass-thinking-knob", epoch),
+            Animation::new(motion(280)).with_easing(ease_out_quint()),
+            move |el, t| {
+                let size = slider_knob_size(epoch, t);
+                el.right(px(-size / 2.0))
+                    .top(px((THINKING_TRACK_H - size) / 2.0))
+                    .size(px(size))
+            },
+        );
+    let carrier = div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .bottom_0()
+        .w(px(slider_step_x(steps, knob_index)))
+        .child(div().w_full().h_full().rounded_full().bg(brand_tint()))
+        .child(knob)
+        .with_animation(
+            ("glass-thinking-carrier", epoch),
+            Animation::new(motion(280)).with_easing(ease_out_quint()),
+            move |el, t| el.w(px(slider_knob_x(steps, from_index, knob_index, epoch, t))),
+        );
+
+    let dots = (0..steps).map(|index| {
+        let centre = slider_step_x(steps, index);
+        div()
+            .absolute()
+            .left(px(centre - 2.0))
+            .top(px(THINKING_TRACK_H / 2.0 - 2.0))
+            .size(px(4.0))
+            .rounded_full()
+            .bg(tint(0x2E))
+    });
+    // Invisible click zones on the snap boundaries (midpoints between step
+    // centres — the same rounding `snap_step` pins), so a click anywhere on
+    // the track lands on the nearest step.
+    let zones = (0..steps).map(|index| {
+        let centre = slider_step_x(steps, index);
+        let left = if index == 0 {
+            0.0
+        } else {
+            (slider_step_x(steps, index - 1) + centre) / 2.0
+        };
+        let right = if index + 1 == steps {
+            THINKING_TRACK_W
+        } else {
+            (centre + slider_step_x(steps, index + 1)) / 2.0
+        };
+        let level = ladder[index];
+        div()
+            .id(("glass-thinking-step", index))
+            .absolute()
+            .left(px(left))
+            .top_0()
+            .w(px(right - left))
+            .h_full()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.set_thinking(level, cx);
+            }))
+    });
+    let track = div()
+        .relative()
+        .w(px(THINKING_TRACK_W))
+        .h(px(THINKING_TRACK_H))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(tint(0x0A))
+        .border_1()
+        .border_color(panel_border_soft())
+        .when(parked, |this| this.opacity(0.45))
+        .children(dots)
+        .child(carrier)
+        .children(zones);
+
+    section
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(orb)
+                .child(track),
+        )
+        .child(
+            div()
+                .px(px(10.0))
+                .text_size(px(10.0))
+                .line_height(px(14.0))
+                .text_color(ink_muted())
+                .child(caption_text)
+                .with_animation(
+                    ("glass-thinking-caption", epoch),
+                    Animation::new(motion(280)).with_easing(ease_out_quint()),
+                    move |el, t| el.opacity(thinking_caption_opacity(epoch, t)),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn model_menu_panel(
     models: &[ModelChoice],
     selected: usize,
     catalog: ModelCatalog,
     thinking: ThinkingLevel,
+    thinking_epoch: usize,
+    thinking_from: Option<usize>,
     cx: &mut Context<GlassPreview>,
 ) -> Stateful<Div> {
     let combo_count = models.iter().take_while(|choice| choice.combo).count();
@@ -4128,62 +4515,13 @@ fn model_menu_panel(
                         .map(|index| model_option(index, &models[index], selected, cx)),
                 ),
         )
-        .child(
-            div()
-                .mt(px(6.0))
-                .pt(px(6.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .border_t_1()
-                .border_color(panel_border_soft())
-                .child(model_group_label("THINKING", thinking.label()))
-                .child(
-                    div()
-                        .h(px(26.0))
-                        .px(px(3.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(2.0))
-                        .rounded(px(8.0))
-                        .bg(tint(0x0A))
-                        .children(ThinkingLevel::ALL.into_iter().enumerate().map(
-                            |(index, level)| {
-                                let active = level == thinking;
-                                div()
-                                    .id(("glass-thinking-option", index))
-                                    .flex_1()
-                                    .h(px(20.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .tooltip(hint(level.hint()))
-                                    .when(active, |this| {
-                                        this.bg(brand_tint()).border_1().border_color(brand_line())
-                                    })
-                                    .when(!active, |this| {
-                                        this.hover(|style| style.bg(hover_wash()))
-                                    })
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.set_thinking(level, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if active {
-                                                brand_text()
-                                            } else {
-                                                ink_muted()
-                                            })
-                                            .child(level.label()),
-                                    )
-                            },
-                        )),
-                ),
-        )
+        .child(thinking_section(
+            models.get(selected),
+            thinking,
+            thinking_epoch,
+            thinking_from,
+            cx,
+        ))
         .child(
             div()
                 .mt(px(4.0))
@@ -4327,6 +4665,8 @@ fn conversation_header(
     models: &[ModelChoice],
     model_catalog: ModelCatalog,
     thinking: ThinkingLevel,
+    thinking_epoch: usize,
+    thinking_from: Option<usize>,
     model_menu: bool,
     session_map: bool,
     cx: &mut Context<GlassPreview>,
@@ -4436,6 +4776,8 @@ fn conversation_header(
                         model,
                         model_catalog,
                         thinking,
+                        thinking_epoch,
+                        thinking_from,
                         cx,
                     )))
                 }),
@@ -5035,6 +5377,17 @@ fn map_node(
         )
 }
 
+/// The model pill's fixed outer width: a pure function of the layout mode
+/// only, never of the label, so the header's centring and the menu panel's
+/// anchor stay put across model and level changes.
+fn pill_w(compact: bool) -> f32 {
+    if compact {
+        MODEL_PILL_W_COMPACT
+    } else {
+        MODEL_PILL_W
+    }
+}
+
 fn model_pill(
     compact: bool,
     label: &str,
@@ -5044,6 +5397,7 @@ fn model_pill(
     div()
         .id("glass-model")
         .flex_shrink_0()
+        .w(px(pill_w(compact)))
         .flex()
         .items_center()
         .gap(px(6.0))
@@ -5061,6 +5415,9 @@ fn model_pill(
         .child(icon("sparkles", 12.0, brand()))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ink())
@@ -8855,6 +9212,17 @@ fn map_toggle(active: bool, cx: &mut Context<GlassPreview>) -> Stateful<Div> {
         ))
 }
 
+/// Glyph for the maximize window control: a plain square to maximize, the
+/// overlapping-squares restore glyph while the window is maximized — the
+/// native Windows behaviour, where the same button restores down.
+fn max_icon(maximized: bool) -> &'static str {
+    if maximized {
+        "copy"
+    } else {
+        "square"
+    }
+}
+
 fn window_control(
     id: &'static str,
     name: &'static str,
@@ -9227,6 +9595,7 @@ mod tests {
             assert_eq!(ThinkingLevel::from_effort(level.effort()), level);
         }
         assert_eq!(ThinkingLevel::Auto.effort(), ReasoningEffort::Auto);
+        assert_eq!(ThinkingLevel::Minimal.effort(), ReasoningEffort::Minimal);
         assert_eq!(ThinkingLevel::Fast.effort(), ReasoningEffort::Low);
         assert_eq!(ThinkingLevel::Balanced.effort(), ReasoningEffort::Medium);
         assert_eq!(ThinkingLevel::Deep.effort(), ReasoningEffort::High);
@@ -9307,6 +9676,151 @@ mod tests {
             effective_thinking("gpt-4o-mini", ThinkingLevel::Auto),
             (ThinkingLevel::Auto, false)
         );
+    }
+
+    fn choice(id: &str, combo: bool) -> ModelChoice {
+        ModelChoice {
+            id: id.to_string(),
+            label: id.to_string(),
+            blurb: String::new(),
+            combo,
+            local: false,
+            backend: None,
+            endpoint: None,
+        }
+    }
+
+    #[test]
+    fn thinking_ladder_is_per_model_not_fixed() {
+        use ThinkingLevel::{Balanced, Deep, Fast, Max, Minimal};
+        // Fast-tier models offer nothing: the menu shows the note, no slider.
+        assert!(ladder_for_choice(&choice("claude-haiku-4.5", false)).is_empty());
+        assert!(ladder_for_choice(&choice("llama-3.3-70b", false)).is_empty());
+        // GPT-5 family: the full ladder, Minimal through Max.
+        assert_eq!(
+            ladder_for_choice(&choice("gpt-5.5", false)),
+            vec![Minimal, Fast, Balanced, Deep, Max]
+        );
+        // Opus has Max but no Minimal.
+        assert_eq!(
+            ladder_for_choice(&choice("claude-opus-4.6", false)),
+            vec![Fast, Balanced, Deep, Max]
+        );
+        // Unknown custom ids get the conservative trio.
+        assert_eq!(
+            ladder_for_choice(&choice("some-custom-model", false)),
+            vec![Fast, Balanced, Deep]
+        );
+        // Combos always get the trio, whatever their name suggests.
+        assert_eq!(
+            ladder_for_choice(&choice("gpt-5.5-combo", true)),
+            vec![Fast, Balanced, Deep]
+        );
+    }
+
+    #[test]
+    fn shown_thinking_clamps_combos_and_coerces_singles() {
+        use ThinkingLevel::{Auto, Deep, Max};
+        let combo = choice("router-combo", true);
+        let combo_ladder = ladder_for_choice(&combo);
+        // A stored Max cannot be a combo step; it clamps to the top rung.
+        assert_eq!(shown_thinking(&combo, &combo_ladder, Max), Deep);
+        assert_eq!(shown_thinking(&combo, &combo_ladder, Deep), Deep);
+        assert_eq!(shown_thinking(&combo, &combo_ladder, Auto), Auto);
+        // Single models defer to per-model coercion.
+        let sonnet = choice("claude-sonnet-4.6", false);
+        let sonnet_ladder = ladder_for_choice(&sonnet);
+        assert_eq!(shown_thinking(&sonnet, &sonnet_ladder, Max), Deep);
+        let opus = choice("claude-opus-4.6", false);
+        let opus_ladder = ladder_for_choice(&opus);
+        assert_eq!(shown_thinking(&opus, &opus_ladder, Max), Max);
+    }
+
+    #[test]
+    fn slider_index_and_level_lookup_stay_on_the_ladder() {
+        use ThinkingLevel::{Auto, Balanced, Deep, Fast, Max, Minimal};
+        let ladder = [Minimal, Fast, Balanced, Deep, Max];
+        // Auto never has a slider index: it lives on the orb.
+        assert_eq!(slider_index(&ladder, Auto), None);
+        assert_eq!(slider_index(&ladder, Minimal), Some(0));
+        assert_eq!(slider_index(&ladder, Max), Some(4));
+        // A level the model does not offer has no index either.
+        let trio = [Fast, Balanced, Deep];
+        assert_eq!(slider_index(&trio, Max), None);
+        assert_eq!(level_for_index(&trio, 0), Some(Fast));
+        assert_eq!(level_for_index(&trio, 2), Some(Deep));
+        // Out-of-range indices clamp to the top step; empty ladders have none.
+        assert_eq!(level_for_index(&trio, 99), Some(Deep));
+        assert_eq!(level_for_index(&[], 0), None);
+    }
+
+    #[test]
+    fn snap_step_rounds_to_the_nearest_rung_and_clamps() {
+        // Three steps: centres at 0, 0.5 and 1 of the travel.
+        assert_eq!(snap_step(0.0, 3), 0);
+        assert_eq!(snap_step(0.24, 3), 0);
+        assert_eq!(snap_step(0.26, 3), 1);
+        assert_eq!(snap_step(0.5, 3), 1);
+        assert_eq!(snap_step(0.74, 3), 1);
+        assert_eq!(snap_step(0.76, 3), 2);
+        assert_eq!(snap_step(1.0, 3), 2);
+        // Two and five steps follow the same rounding.
+        assert_eq!(snap_step(0.49, 2), 0);
+        assert_eq!(snap_step(0.51, 2), 1);
+        assert_eq!(snap_step(0.13, 5), 1);
+        assert_eq!(snap_step(0.99, 5), 4);
+        // Out-of-range fractions clamp instead of escaping the ladder.
+        assert_eq!(snap_step(-0.5, 4), 0);
+        assert_eq!(snap_step(1.5, 4), 3);
+        assert_eq!(snap_step(0.8, 1), 0);
+        assert_eq!(snap_step(0.8, 0), 0);
+    }
+
+    #[test]
+    fn slider_knob_glides_between_steps_and_rests_at_epoch_zero() {
+        // Step centres for a 3-step ladder: knob radius, mid travel, end.
+        assert!((slider_step_x(3, 0) - 11.0).abs() < f32::EPSILON);
+        assert!((slider_step_x(3, 1) - 113.0).abs() < f32::EPSILON);
+        assert!((slider_step_x(3, 2) - 215.0).abs() < f32::EPSILON);
+        // Epoch 0 never animates: the knob rests on its step at any t.
+        assert!((slider_knob_x(3, 0, 2, 0, 0.0) - 215.0).abs() < f32::EPSILON);
+        assert!((slider_knob_x(3, 0, 2, 0, 0.5) - 215.0).abs() < f32::EPSILON);
+        // Mid-glide the knob sits halfway between the two centres.
+        assert!((slider_knob_x(3, 0, 2, 1, 0.5) - 113.0).abs() < f32::EPSILON);
+        assert!((slider_knob_x(3, 2, 0, 1, 0.0) - 215.0).abs() < f32::EPSILON);
+        assert!((slider_knob_x(3, 2, 0, 1, 1.0) - 11.0).abs() < f32::EPSILON);
+        // The swell peaks mid-glide and is gone at both ends and at rest.
+        assert!((slider_knob_size(0, 0.5) - THINKING_KNOB).abs() < f32::EPSILON);
+        assert!((slider_knob_size(1, 0.0) - THINKING_KNOB).abs() < f32::EPSILON);
+        assert!((slider_knob_size(1, 1.0) - THINKING_KNOB).abs() < 0.01);
+        assert!((slider_knob_size(1, 0.5) - THINKING_KNOB * 1.12).abs() < 0.01);
+        // The caption is fully opaque at rest and fades in after a change.
+        assert_eq!(thinking_caption_opacity(0, 0.0), 1.0);
+        assert!((thinking_caption_opacity(1, 0.0) - 0.35).abs() < f32::EPSILON);
+        assert!((thinking_caption_opacity(1, 1.0) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn max_control_glyph_reflects_the_window_state() {
+        // Native Windows behaviour: square to maximize, the overlapping
+        // restore glyph while maximized.
+        assert_eq!(max_icon(false), "square");
+        assert_eq!(max_icon(true), "copy");
+        // Both glyphs must actually be in the embedded icon set.
+        assert!(crate::design::icon::asset("icon/square.svg").is_some());
+        assert!(crate::design::icon::asset("icon/copy.svg").is_some());
+    }
+
+    #[test]
+    fn model_pill_width_depends_on_layout_mode_only() {
+        // The pill can never size to its label again: full and compact
+        // widths are constants, so model/level changes cannot move the
+        // centred header or the menu panel anchored to the pill.
+        assert_eq!(pill_w(false), MODEL_PILL_W);
+        assert_eq!(pill_w(true), MODEL_PILL_W_COMPACT);
+        assert_eq!(MODEL_PILL_W, 248.0);
+        assert_eq!(MODEL_PILL_W_COMPACT, 168.0);
+        assert!(MODEL_PILL_W_COMPACT < MODEL_PILL_W);
     }
 
     #[test]
