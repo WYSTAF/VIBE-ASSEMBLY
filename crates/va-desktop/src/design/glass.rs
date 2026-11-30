@@ -2456,10 +2456,39 @@ const ROUTER_PRESETS: &[ProviderPreset] = &[
     },
 ];
 
+/// Local inference servers: first-class sources whose whole point is the
+/// models they serve on this machine, listed by discovery after a save.
+const LOCAL_PRESETS: &[ProviderPreset] = &[
+    // Vibe Local's fixed default endpoint (va-core `local_node`: HTTP
+    // probe on 127.0.0.1:20129, OpenAI-shaped `/v1` surface). The
+    // VIBE_LOCAL_HOST / VIBE_LOCAL_PORT environment overrides apply to
+    // the built-in node rows, not to a provider saved from this preset.
+    ProviderPreset {
+        id: "vibe-local",
+        name: "Vibe Local",
+        base_url: "http://127.0.0.1:20129/v1",
+        keyless: true,
+        icon: PresetIcon::Monogram("VL", 0xFDCC02, 0x101010),
+    },
+    // Unsloth Studio's official local API (OpenAI/Anthropic-compatible,
+    // `GET /v1/models` included) on its default port 8888. Access is
+    // secured by a key the user generates in Studio's Settings > API
+    // (`sk-unsloth-…`), so the key field stays — Studio's opt-in keyless
+    // inference for localhost simply leaves it empty.
+    ProviderPreset {
+        id: "unsloth",
+        name: "Unsloth Studio",
+        base_url: "http://localhost:8888/v1",
+        keyless: false,
+        icon: PresetIcon::Monogram("U", 0x4D7C0F, 0xFFFFFF),
+    },
+];
+
 fn preset_by_id(id: &str) -> Option<&'static ProviderPreset> {
     PROVIDER_PRESETS
         .iter()
         .chain(ROUTER_PRESETS)
+        .chain(LOCAL_PRESETS)
         .find(|preset| preset.id == id)
 }
 
@@ -7229,6 +7258,13 @@ fn provider_form_view(
             "ROUTERS",
             PROVIDER_PRESETS.len(),
             ROUTER_PRESETS,
+            effective,
+            cx,
+        ))
+        .child(preset_group(
+            "LOCAL",
+            PROVIDER_PRESETS.len() + ROUTER_PRESETS.len(),
+            LOCAL_PRESETS,
             effective,
             cx,
         ))
@@ -13603,7 +13639,11 @@ mod tests {
     #[test]
     fn preset_table_is_internally_consistent() {
         let mut ids = HashSet::new();
-        for preset in PROVIDER_PRESETS.iter().chain(ROUTER_PRESETS) {
+        for preset in PROVIDER_PRESETS
+            .iter()
+            .chain(ROUTER_PRESETS)
+            .chain(LOCAL_PRESETS)
+        {
             assert!(ids.insert(preset.id), "duplicate preset id {}", preset.id);
             assert!(!preset.name.is_empty());
             assert!(
@@ -13625,14 +13665,17 @@ mod tests {
                 );
             }
         }
-        // Only the two local servers are keyless.
+        // Only the keyless local servers: the two third-party locals and
+        // the Vibe Local node. Unsloth Studio is NOT keyless — it gates
+        // its API behind a locally generated key by default.
         let keyless: Vec<&str> = PROVIDER_PRESETS
             .iter()
             .chain(ROUTER_PRESETS)
+            .chain(LOCAL_PRESETS)
             .filter(|preset| preset.keyless)
             .map(|preset| preset.id)
             .collect();
-        assert_eq!(keyless, vec!["ollama", "lmstudio"]);
+        assert_eq!(keyless, vec!["ollama", "lmstudio", "vibe-local"]);
         // The Vibe Router preset carries the owner's official mark on its
         // brand-yellow tile.
         assert_eq!(
@@ -13660,15 +13703,37 @@ mod tests {
                 other => panic!("preset {id} should carry {asset}, got {other:?}"),
             }
         }
-        // Only the two router presets with no clean logo source anywhere
-        // still stand in as monograms.
+        // The two router presets with no clean logo source anywhere, and
+        // the two local sources (family tiles by design), stand in as
+        // monograms.
         let monograms: Vec<&str> = PROVIDER_PRESETS
             .iter()
             .chain(ROUTER_PRESETS)
+            .chain(LOCAL_PRESETS)
             .filter(|preset| matches!(preset.icon, PresetIcon::Monogram(..)))
             .map(|preset| preset.id)
             .collect();
-        assert_eq!(monograms, vec!["9router", "omniroute"]);
+        assert_eq!(
+            monograms,
+            vec!["9router", "omniroute", "vibe-local", "unsloth"]
+        );
+        // The Vibe Local preset points at the fixed default endpoint
+        // va-core's local-node code defines — the two must never drift.
+        let vibe_local_url = format!(
+            "http://{}:{}/v1",
+            va_core::local_node::DEFAULT_LOCAL_HOST,
+            va_core::local_node::DEFAULT_LOCAL_PORT
+        );
+        assert_eq!(
+            preset_by_id("vibe-local").map(|preset| preset.base_url),
+            Some(vibe_local_url.as_str())
+        );
+        // Unsloth Studio's official local API default (docs: `unsloth
+        // studio -p 8888`, OpenAI-compatible `/v1` surface).
+        assert_eq!(
+            preset_by_id("unsloth").map(|preset| preset.base_url),
+            Some("http://localhost:8888/v1")
+        );
     }
 
     #[test]
